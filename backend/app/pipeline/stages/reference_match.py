@@ -55,26 +55,17 @@ async def run_reference_match(
         )
     primary_path = paths[0]
 
-    # 1. Generate the query embedding matching the index provider space
+    # 1. Generate the query embedding and search against the golden index
+    # (with offline 512D OpenCLIP companion fallback when a Gemini index loses internet)
+    used_offline_clip = False
+    embedding_provider = getattr(embedding_service, "provider", None) or "clip"
     try:
-        pil_img = load_pil_image(primary_path)
+        pil_img = await asyncio.to_thread(load_pil_image, primary_path)
         if hasattr(embedding_service, "generate_embedding_for_index") and getattr(embedding_service, "_provider", None):
-            query_embedding, _ = await asyncio.to_thread(embedding_service.generate_embedding_for_index, pil_img)
+            query_embedding, embedding_provider = await asyncio.to_thread(embedding_service.generate_embedding_for_index, pil_img)
         else:
             query_embedding = await asyncio.to_thread(embedding_service.generate_embedding, pil_img)
-    except Exception as exc:
-        logger.exception("Embedding generation failed for inspection %s", inspection_id)
-        return await state.record_stage(
-            StageResult(
-                stage=PipelineStageName.REFERENCE_MATCH,
-                status="failed",
-                error=f"Embedding generation failed: {exc}",
-            )
-        )
-
-    # 2. Vector search against the golden index
-    try:
-        candidates: list[tuple[str, float]] = embedding_service.search(query_embedding, k=5)
+        candidates: list[tuple[str, float]] = await asyncio.to_thread(embedding_service.search, query_embedding, 5)
     except EmbeddingDimensionMismatch as exc:
         logger.error("Dimension mismatch during vector search: %s", exc)
         return await state.record_stage(
@@ -85,6 +76,64 @@ async def run_reference_match(
                 error="Embedding dimension mismatch against golden index — manual review required",
             )
         )
+    except Exception as exc:
+        # Attempt offline 512D OpenCLIP fallback if primary Gemini index failed due to connectivity/quota
+        if (
+            getattr(embedding_service, "_provider", None) == "gemini"
+            and hasattr(embedding_service, "search_clip_fallback")
+        ):
+            try:
+                fallback_svc = getattr(embedding_service, "_clip_fallback", None)
+                if fallback_svc is None or fallback_svc.index_size == 0:
+                    refs: list[tuple[str, str]] = []
+                    if db is not None:
+                        rows = (await db.execute(select(GoldenReference.image_path, GoldenReference.id))).all()
+                        refs = [(r[0], str(r[1])) for r in rows if r[0]]
+                    elif AsyncSessionLocal is not None:
+                        async with AsyncSessionLocal() as session:
+                            rows = (await session.execute(select(GoldenReference.image_path, GoldenReference.id))).all()
+                            refs = [(r[0], str(r[1])) for r in rows if r[0]]
+                    if refs:
+                        rebuilt_count = await asyncio.to_thread(embedding_service.rebuild_clip_fallback, refs)
+                        if rebuilt_count > 0:
+                            try:
+                                await asyncio.to_thread(embedding_service.save_index, settings.FAISS_INDEX_PATH)
+                            except Exception:
+                                pass
+                pil_img_fb = await asyncio.to_thread(load_pil_image, primary_path)
+                candidates = await asyncio.to_thread(embedding_service.search_clip_fallback, pil_img_fb, 5)
+                if candidates:
+                    used_offline_clip = True
+                    embedding_provider = "clip_offline_fallback"
+                    reasons = list(state.memory.offline_reasons)
+                    reasons.append(f"stage3_reference_match: {exc}")
+                    await state.memory.update(degraded_offline=True, offline_reasons=reasons)
+                    logger.warning(
+                        "Stage 3 offline OpenCLIP fallback active for inspection %s (primary failed: %s)",
+                        inspection_id,
+                        exc,
+                    )
+                else:
+                    raise exc
+            except Exception as fb_exc:
+                logger.exception("Embedding generation failed (online & CLIP fallback) for inspection %s", inspection_id)
+                return await state.record_stage(
+                    StageResult(
+                        stage=PipelineStageName.REFERENCE_MATCH,
+                        status="failed",
+                        error=f"Embedding generation failed: {fb_exc}",
+                    )
+                )
+        else:
+            logger.exception("Embedding generation failed for inspection %s", inspection_id)
+            return await state.record_stage(
+                StageResult(
+                    stage=PipelineStageName.REFERENCE_MATCH,
+                    status="failed",
+                    error=f"Embedding generation failed: {exc}",
+                )
+            )
+
     if not candidates:
         return await state.record_stage(
             StageResult(
@@ -100,6 +149,8 @@ async def run_reference_match(
         "primary_image": primary_path,
         "best_score": round(best_score, 4),
         "threshold": settings.SIMILARITY_THRESHOLD,
+        "embedding_provider": embedding_provider,
+        "degraded_offline": used_offline_clip,
         "candidates": [
             {"reference_id": cid, "score": round(float(score), 4)} for cid, score in candidates
         ],

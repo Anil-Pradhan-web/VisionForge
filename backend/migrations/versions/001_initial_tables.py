@@ -53,7 +53,7 @@ def upgrade() -> None:
         sa.Column('roi_template_path', sa.String(512), nullable=True),
         sa.Column('view_angle', sa.String(50), nullable=False, server_default='front'),
         sa.Column('description', sa.Text(), nullable=True),
-        sa.Column('meta', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column('meta', postgresql.JSONB(astext_type=sa.Text()).with_variant(sa.JSON(), 'sqlite'), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
@@ -66,7 +66,7 @@ def upgrade() -> None:
         sa.Column('vendor_id', postgresql.UUID(as_uuid=True), sa.ForeignKey('vendors.id', ondelete='RESTRICT'), nullable=False, index=True),
         sa.Column('location', sa.String(255), nullable=False, index=True),
         sa.Column('golden_reference_id', postgresql.UUID(as_uuid=True), sa.ForeignKey('golden_references.id', ondelete='SET NULL'), nullable=True),
-        sa.Column('image_paths', postgresql.ARRAY(sa.String()), nullable=False),
+        sa.Column('image_paths', postgresql.ARRAY(sa.String()).with_variant(sa.JSON(), 'sqlite'), nullable=False),
         sa.Column('image_count', sa.Integer(), nullable=False, server_default='1'),
         sa.Column('quality_passed', sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column('quality_failure_reason', sa.String(500), nullable=True),
@@ -85,7 +85,7 @@ def upgrade() -> None:
         sa.Column('reviewer_comment', sa.String(2000), nullable=True),
         sa.Column('reviewed_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('created_by', postgresql.UUID(as_uuid=True), sa.ForeignKey('users.id', ondelete='RESTRICT'), nullable=False),
-        sa.Column('working_memory', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column('working_memory', postgresql.JSONB(astext_type=sa.Text()).with_variant(sa.JSON(), 'sqlite'), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False, index=True),
         sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
@@ -100,13 +100,13 @@ def upgrade() -> None:
         sa.Column('confidence', sa.Float(), nullable=False),
         sa.Column('roi_id', sa.String(100), nullable=False),
         sa.Column('roi_type', sa.String(50), nullable=False),
-        sa.Column('bounding_box', postgresql.JSONB(astext_type=sa.Text()), nullable=False),
+        sa.Column('bounding_box', postgresql.JSONB(astext_type=sa.Text()).with_variant(sa.JSON(), 'sqlite'), nullable=False),
         sa.Column('detected_count', sa.Integer(), nullable=True),
         sa.Column('expected_count', sa.Integer(), nullable=True),
-        sa.Column('component_findings', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column('component_findings', postgresql.JSONB(astext_type=sa.Text()).with_variant(sa.JSON(), 'sqlite'), nullable=True),
         sa.Column('evidence_summary', sa.String(2000), nullable=False),
         sa.Column('explanation', sa.String(2000), nullable=False),
-        sa.Column('raw_output', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column('raw_output', postgresql.JSONB(astext_type=sa.Text()).with_variant(sa.JSON(), 'sqlite'), nullable=True),
         sa.Column('processing_time_ms', sa.Integer(), nullable=False),
         sa.Column('failed', sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column('failure_reason', sa.String(500), nullable=True),
@@ -120,8 +120,9 @@ def downgrade() -> None:
     op.drop_table('golden_references')
     op.drop_table('vendors')
     op.drop_table('users')
-    op.execute('DROP TYPE IF EXISTS agent_type')
-    op.execute('DROP TYPE IF EXISTS review_decision')
-    op.execute('DROP TYPE IF EXISTS policy_action')
-    op.execute('DROP TYPE IF EXISTS inspection_verdict')
-    op.execute('DROP TYPE IF EXISTS user_role')
+    if op.get_bind().dialect.name == 'postgresql':
+        op.execute('DROP TYPE IF EXISTS agent_type')
+        op.execute('DROP TYPE IF EXISTS review_decision')
+        op.execute('DROP TYPE IF EXISTS policy_action')
+        op.execute('DROP TYPE IF EXISTS inspection_verdict')
+        op.execute('DROP TYPE IF EXISTS user_role')

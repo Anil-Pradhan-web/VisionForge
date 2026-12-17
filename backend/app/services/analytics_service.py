@@ -1,12 +1,12 @@
 # backend/app/services/analytics_service.py
 """
-Analytics Service — High Performance KPI & Risk Aggregations (Anil, W4 D4).
+Analytics Service — SQL-Aggregated KPI & Risk Queries.
 
-Provides database-driven queries for:
+Provides DB-side SQL aggregations (no full-table ORM Python scans) for:
 - Summary KPI Cards (total, fraud count, fraud rate, pending reviews)
 - Vendor Risk Matrix (vendor breakdown, risk categorization)
 - Location Distribution (inspections & fraud by audit location)
-- Time Series / Trend Analysis (monthly / daily trends)
+- Time Series / Trend Analysis (daily trend grouping)
 - Operator Performance Breakdown (auditor inspection counts & review metrics)
 
 Includes strict Role-Based Access Control (RBAC):
@@ -17,11 +17,9 @@ Includes strict Role-Based Access Control (RBAC):
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
-from typing import Any
-from uuid import UUID
+from datetime import date, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.inspection import (
@@ -48,53 +46,72 @@ from app.schemas.analytics import (
 logger = logging.getLogger("app.services.analytics_service")
 
 
+def _fraud_predicate():
+    return or_(
+        Inspection.verdict == InspectionVerdict.REJECT,
+        Inspection.policy_action == PolicyAction.QUARANTINE,
+        and_(
+            Inspection.fraud_probability.is_not(None),
+            Inspection.fraud_probability >= 0.70,
+        ),
+    )
+
+
+def _accepted_predicate():
+    return or_(
+        Inspection.verdict == InspectionVerdict.ACCEPT,
+        Inspection.policy_action == PolicyAction.ACCEPT,
+    )
+
+
+def _pending_review_predicate():
+    return or_(
+        Inspection.verdict == InspectionVerdict.REVIEW,
+        Inspection.policy_action == PolicyAction.VENDOR_VERIFICATION,
+        and_(
+            Inspection.review_decision == ReviewDecision.PENDING,
+            Inspection.status == InspectionStatus.COMPLETED,
+        ),
+    )
+
+
 class AnalyticsService:
-    """Service providing aggregated inspection analytics with RBAC filtering."""
+    """Service providing SQL-aggregated inspection analytics with RBAC filtering."""
 
     def _apply_rbac(self, query, user: User):
-        """Filters query to user's own records if operator."""
+        """Filter query to user's own records when role is operator."""
         if user.role == UserRole.OPERATOR:
             return query.where(Inspection.created_by == user.id)
         return query
 
     async def get_summary_metrics(self, db: AsyncSession, user: User) -> SummaryMetricsResponse:
-        """Calculate high-level summary KPIs."""
-        base_query = select(Inspection)
-        scoped_query = self._apply_rbac(base_query, user)
+        """Calculate high-level summary KPIs via SQL aggregate query."""
+        fraud_sum = func.sum(case((_fraud_predicate(), 1), else_=0))
+        accepted_sum = func.sum(case((_accepted_predicate(), 1), else_=0))
+        quarantined_sum = func.sum(case((Inspection.policy_action == PolicyAction.QUARANTINE, 1), else_=0))
+        pending_sum = func.sum(case((_pending_review_predicate(), 1), else_=0))
 
-        result = await db.execute(scoped_query)
-        inspections = result.scalars().all()
+        query = select(
+            func.count(Inspection.id),
+            fraud_sum,
+            accepted_sum,
+            quarantined_sum,
+            pending_sum,
+            func.avg(Inspection.judge_confidence),
+        )
+        query = self._apply_rbac(query, user)
+        row = (await db.execute(query)).one()
 
-        total = len(inspections)
+        total = int(row[0] or 0)
         if total == 0:
             return SummaryMetricsResponse()
 
-        fraud_count = sum(
-            1 for i in inspections
-            if i.verdict == InspectionVerdict.REJECT
-            or (i.policy_action == PolicyAction.QUARANTINE)
-            or (i.fraud_probability is not None and i.fraud_probability >= 0.70)
-        )
-        accepted_count = sum(
-            1 for i in inspections
-            if i.verdict == InspectionVerdict.ACCEPT or i.policy_action == PolicyAction.ACCEPT
-        )
-        quarantined_count = sum(
-            1 for i in inspections if i.policy_action == PolicyAction.QUARANTINE
-        )
-        pending_reviews = sum(
-            1 for i in inspections
-            if i.verdict == InspectionVerdict.REVIEW
-            or i.policy_action == PolicyAction.VENDOR_VERIFICATION
-            or (i.review_decision == ReviewDecision.PENDING and i.status == InspectionStatus.COMPLETED)
-        )
-
-        confidences = [
-            i.judge_confidence * 100.0
-            for i in inspections
-            if i.judge_confidence is not None
-        ]
-        avg_conf = round(sum(confidences) / len(confidences), 1) if confidences else 95.0
+        fraud_count = int(row[1] or 0)
+        accepted_count = int(row[2] or 0)
+        quarantined_count = int(row[3] or 0)
+        pending_reviews = int(row[4] or 0)
+        avg_conf_raw = row[5]
+        avg_conf = round(float(avg_conf_raw) * 100.0, 1) if avg_conf_raw is not None else 0.0
         fraud_rate = round((fraud_count / total) * 100.0, 1)
 
         return SummaryMetricsResponse(
@@ -108,41 +125,25 @@ class AnalyticsService:
         )
 
     async def get_vendor_risk(self, db: AsyncSession, user: User) -> VendorRiskResponse:
-        """Breakdown of inspections and fraud risk by vendor."""
-        # Query inspections with vendor join
+        """Breakdown of inspections and fraud risk by vendor via SQL GROUP BY."""
+        fraud_sum = func.sum(case((_fraud_predicate(), 1), else_=0))
         query = (
-            select(Inspection.vendor_id, Vendor.name, Inspection.verdict, Inspection.policy_action, Inspection.fraud_probability)
-            .join(Vendor, Inspection.vendor_id == Vendor.id)
-        )
-        if user.role == UserRole.OPERATOR:
-            query = query.where(Inspection.created_by == user.id)
-
-        result = await db.execute(query)
-        rows = result.all()
-
-        vendor_stats: dict[UUID, dict[str, Any]] = {}
-        for row in rows:
-            v_id, v_name, verdict, policy, fraud_prob = row
-            if v_id not in vendor_stats:
-                vendor_stats[v_id] = {
-                    "vendor_id": v_id,
-                    "vendor_name": v_name,
-                    "total": 0,
-                    "fraud": 0,
-                }
-            vendor_stats[v_id]["total"] += 1
-            is_fraud = (
-                verdict == InspectionVerdict.REJECT
-                or policy == PolicyAction.QUARANTINE
-                or (fraud_prob is not None and fraud_prob >= 0.70)
+            select(
+                Inspection.vendor_id,
+                Vendor.name,
+                func.count(Inspection.id),
+                fraud_sum,
             )
-            if is_fraud:
-                vendor_stats[v_id]["fraud"] += 1
+            .join(Vendor, Inspection.vendor_id == Vendor.id)
+            .group_by(Inspection.vendor_id, Vendor.name)
+        )
+        query = self._apply_rbac(query, user)
+        rows = (await db.execute(query)).all()
 
         items: list[VendorRiskItem] = []
-        for v_id, stats in vendor_stats.items():
-            t = stats["total"]
-            f = stats["fraud"]
+        for v_id, v_name, total_raw, fraud_raw in rows:
+            t = int(total_raw or 0)
+            f = int(fraud_raw or 0)
             rate = round((f / t) * 100.0, 1) if t > 0 else 0.0
 
             if rate >= 20.0 or f >= 3:
@@ -155,7 +156,7 @@ class AnalyticsService:
             items.append(
                 VendorRiskItem(
                     vendor_id=v_id,
-                    vendor_name=stats["vendor_name"],
+                    vendor_name=v_name,
                     total_inspections=t,
                     fraud_count=f,
                     fraud_rate_pct=rate,
@@ -167,34 +168,21 @@ class AnalyticsService:
         return VendorRiskResponse(items=items)
 
     async def get_location_risk(self, db: AsyncSession, user: User) -> LocationRiskResponse:
-        """Breakdown of inspections and fraud by facility/location."""
-        query = select(Inspection.location, Inspection.verdict, Inspection.policy_action, Inspection.fraud_probability)
-        if user.role == UserRole.OPERATOR:
-            query = query.where(Inspection.created_by == user.id)
-
-        result = await db.execute(query)
-        rows = result.all()
-
-        loc_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "fraud": 0})
-        for loc, verdict, policy, fraud_prob in rows:
-            clean_loc = loc or "Main Facility"
-            loc_stats[clean_loc]["total"] += 1
-            is_fraud = (
-                verdict == InspectionVerdict.REJECT
-                or policy == PolicyAction.QUARANTINE
-                or (fraud_prob is not None and fraud_prob >= 0.70)
-            )
-            if is_fraud:
-                loc_stats[clean_loc]["fraud"] += 1
+        """Breakdown of inspections and fraud by facility/location via SQL GROUP BY."""
+        loc_expr = func.coalesce(Inspection.location, "Main Facility")
+        fraud_sum = func.sum(case((_fraud_predicate(), 1), else_=0))
+        query = select(loc_expr, func.count(Inspection.id), fraud_sum).group_by(loc_expr)
+        query = self._apply_rbac(query, user)
+        rows = (await db.execute(query)).all()
 
         items: list[LocationRiskItem] = []
-        for loc, stats in loc_stats.items():
-            t = stats["total"]
-            f = stats["fraud"]
+        for loc, total_raw, fraud_raw in rows:
+            t = int(total_raw or 0)
+            f = int(fraud_raw or 0)
             rate = round((f / t) * 100.0, 1) if t > 0 else 0.0
             items.append(
                 LocationRiskItem(
-                    location=loc,
+                    location=loc or "Main Facility",
                     total_inspections=t,
                     fraud_count=f,
                     fraud_rate_pct=rate,
@@ -205,37 +193,31 @@ class AnalyticsService:
         return LocationRiskResponse(items=items)
 
     async def get_trend(self, db: AsyncSession, user: User) -> MonthlyTrendResponse:
-        """Time series trend of inspections and fraud detections."""
-        query = select(Inspection.created_at, Inspection.verdict, Inspection.policy_action, Inspection.fraud_probability)
-        if user.role == UserRole.OPERATOR:
-            query = query.where(Inspection.created_by == user.id)
+        """Daily time-series trend via SQL GROUP BY."""
+        day_expr = func.date(Inspection.created_at)
+        fraud_sum = func.sum(case((_fraud_predicate(), 1), else_=0))
+        query = (
+            select(day_expr, func.count(Inspection.id), fraud_sum)
+            .group_by(day_expr)
+            .order_by(day_expr.asc())
+        )
+        query = self._apply_rbac(query, user)
+        rows = (await db.execute(query)).all()
 
-        result = await db.execute(query)
-        rows = result.all()
-
-        trend_stats: dict[str, dict[str, Any]] = defaultdict(lambda: {"total": 0, "fraud": 0, "sort_key": ""})
-        for dt, verdict, policy, fraud_prob in rows:
-            if dt:
-                period = dt.strftime("%b %d")
-                sort_key = dt.strftime("%Y-%m-%d")
-            else:
-                period = "Sep 24"
-                sort_key = "2026-09-24"
-            trend_stats[period]["total"] += 1
-            trend_stats[period]["sort_key"] = sort_key
-            is_fraud = (
-                verdict == InspectionVerdict.REJECT
-                or policy == PolicyAction.QUARANTINE
-                or (fraud_prob is not None and fraud_prob >= 0.70)
-            )
-            if is_fraud:
-                trend_stats[period]["fraud"] += 1
-
-        sorted_periods = sorted(trend_stats.keys(), key=lambda p: trend_stats[p]["sort_key"])
         items: list[MonthlyTrendItem] = []
-        for period in sorted_periods:
-            t = trend_stats[period]["total"]
-            f = trend_stats[period]["fraud"]
+        for day_val, total_raw, fraud_raw in rows:
+            if day_val is None:
+                period = "Unknown"
+            elif isinstance(day_val, (date, datetime)):
+                period = day_val.strftime("%b %d")
+            else:
+                try:
+                    period = date.fromisoformat(str(day_val)[:10]).strftime("%b %d")
+                except ValueError:
+                    period = str(day_val)
+
+            t = int(total_raw or 0)
+            f = int(fraud_raw or 0)
             rate = round((f / t) * 100.0, 1) if t > 0 else 0.0
             items.append(
                 MonthlyTrendItem(
@@ -249,49 +231,34 @@ class AnalyticsService:
         return MonthlyTrendResponse(items=items)
 
     async def get_operator_performance(self, db: AsyncSession) -> OperatorPerformanceResponse:
-        """Admin-only view: breakdown of inspections, approvals, and overrides per operator."""
+        """Admin-only view: SQL-aggregated breakdown of inspections and reviews per operator."""
+        approved_sum = func.sum(case((Inspection.review_decision == ReviewDecision.APPROVED, 1), else_=0))
+        overridden_sum = func.sum(case((Inspection.review_decision == ReviewDecision.OVERRIDDEN, 1), else_=0))
+
         query = (
             select(
                 User.id,
                 User.full_name,
                 User.email,
-                Inspection.id,
-                Inspection.review_decision,
+                func.count(Inspection.id),
+                approved_sum,
+                overridden_sum,
             )
             .outerjoin(Inspection, User.id == Inspection.created_by)
+            .group_by(User.id, User.full_name, User.email)
         )
-        result = await db.execute(query)
-        rows = result.all()
-
-        op_stats: dict[UUID, dict[str, Any]] = {}
-        for row in rows:
-            u_id, full_name, email, insp_id, decision = row[0], row[1], row[2], row[3], row[4]
-            if u_id not in op_stats:
-                op_stats[u_id] = {
-                    "operator_id": u_id,
-                    "operator_name": full_name or email,
-                    "operator_email": email,
-                    "total": 0,
-                    "approved": 0,
-                    "overridden": 0,
-                }
-            if insp_id is not None:
-                op_stats[u_id]["total"] += 1
-                if decision == ReviewDecision.APPROVED:
-                    op_stats[u_id]["approved"] += 1
-                elif decision == ReviewDecision.OVERRIDDEN:
-                    op_stats[u_id]["overridden"] += 1
+        rows = (await db.execute(query)).all()
 
         items = [
             OperatorPerformanceItem(
-                operator_id=d["operator_id"],
-                operator_name=d["operator_name"],
-                operator_email=d["operator_email"],
-                total_inspections=d["total"],
-                approved_count=d["approved"],
-                overridden_count=d["overridden"],
+                operator_id=u_id,
+                operator_name=full_name or email,
+                operator_email=email,
+                total_inspections=int(total_cnt or 0),
+                approved_count=int(approved_cnt or 0),
+                overridden_count=int(overridden_cnt or 0),
             )
-            for d in op_stats.values()
+            for u_id, full_name, email, total_cnt, approved_cnt, overridden_cnt in rows
         ]
         items.sort(key=lambda x: x.total_inspections, reverse=True)
         return OperatorPerformanceResponse(items=items)

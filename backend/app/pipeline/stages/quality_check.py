@@ -14,6 +14,7 @@ Duplicate detection across the uploaded set (perceptual average hash).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -174,8 +175,10 @@ async def run_quality_check(state: InspectionState) -> StageResult:
             )
         )
 
-    per_image = [validate_image(p) for p in paths]
-    dup_groups = detect_duplicates(paths)
+    def _evaluate_checks_sync() -> tuple[list[dict[str, Any]], list[list[str]]]:
+        return [validate_image(p) for p in paths], detect_duplicates(paths)
+
+    per_image, dup_groups = await asyncio.to_thread(_evaluate_checks_sync)
 
     duplicates = {p for group in dup_groups for p in group[1:]}
 

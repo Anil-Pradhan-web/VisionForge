@@ -42,7 +42,18 @@ if not DEFAULT_WEIGHTS_PATH.exists() and Path("data/yolo_weights/component_detec
     DEFAULT_WEIGHTS_PATH = Path("data/yolo_weights/component_detector.pt")
 
 _GLOBAL_YOLO_CACHE: dict[str, Any] = {}
+_YOLO_PREDICT_LOCKS: dict[int, threading.Lock] = {}
 _YOLO_LOCK = threading.Lock()
+
+
+def _get_yolo_predict_lock(model: Any) -> threading.Lock:
+    model_id = id(model)
+    with _YOLO_LOCK:
+        lock = _YOLO_PREDICT_LOCKS.get(model_id)
+        if lock is None:
+            lock = threading.Lock()
+            _YOLO_PREDICT_LOCKS[model_id] = lock
+        return lock
 
 
 def calculate_opencv_ssim(
@@ -181,12 +192,14 @@ class StructuralAgent(BaseAgent):
             return []
 
         try:
-            # Ultralytics model call
-            results = self._yolo_model.predict(
-                source=img_cv,
-                conf=self.yolo_conf,
-                verbose=False,
-            )
+            # Serialize Ultralytics .predict() calls per model instance for thread safety
+            predict_lock = _get_yolo_predict_lock(self._yolo_model)
+            with predict_lock:
+                results = self._yolo_model.predict(
+                    source=img_cv,
+                    conf=self.yolo_conf,
+                    verbose=False,
+                )
             if not results:
                 return []
 
@@ -310,11 +323,13 @@ class StructuralAgent(BaseAgent):
 
         ssim_defect = ssim_score < threshold
 
-        # 5. YOLO Component Detection on Paired Crops (Concurrent worker threads)
+        # 5. YOLO Component Detection on Paired Crops (thread-safe sequential pair off the event loop)
         roi_bbox = roi_data.get("bbox")
-        golden_components, inspection_components = await asyncio.gather(
-            asyncio.to_thread(self._detect_components_yolo, golden_cv, roi_bbox),
-            asyncio.to_thread(self._detect_components_yolo, inspection_cv, roi_bbox),
+        golden_components, inspection_components = await asyncio.to_thread(
+            lambda: (
+                self._detect_components_yolo(golden_cv, roi_bbox),
+                self._detect_components_yolo(inspection_cv, roi_bbox),
+            )
         )
 
         golden_counts = Counter(c["class_name"] for c in golden_components)
@@ -327,27 +342,42 @@ class StructuralAgent(BaseAgent):
 
         all_detected_classes = set(golden_counts.keys()) | set(inspection_counts.keys())
         expected_comps = roi_data.get("expected_components") or roi_data.get("expectedComponents") or []
+        expected_spec: dict[str, dict[str, Any]] = {}
         for ec in expected_comps:
-            if isinstance(ec, dict) and "class_name" in ec:
-                all_detected_classes.add(ec["class_name"])
-            elif isinstance(ec, dict) and "className" in ec:
-                all_detected_classes.add(ec["className"])
+            if not isinstance(ec, dict):
+                continue
+            cls_name = ec.get("class_name") or ec.get("className")
+            if not cls_name:
+                continue
+            exp_val = ec.get("expected_count") if ec.get("expected_count") is not None else ec.get("expectedCount")
+            req_val = bool(ec.get("required", True))
+            all_detected_classes.add(str(cls_name))
+            if exp_val is not None:
+                expected_spec[str(cls_name)] = {"count": int(exp_val), "required": req_val}
 
+        total_expected_count = 0
         for cls_name in sorted(all_detected_classes):
             g_cnt = golden_counts.get(cls_name, 0)
             i_cnt = inspection_counts.get(cls_name, 0)
+            spec = expected_spec.get(cls_name)
+            if self._yolo_model is not None and spec is not None and spec["required"]:
+                expected_cnt = max(g_cnt, spec["count"])
+            else:
+                expected_cnt = g_cnt
+            total_expected_count += expected_cnt
 
             finding = {
                 "class_name": cls_name,
                 "golden_count": g_cnt,
+                "expected_count": expected_cnt,
                 "inspection_count": i_cnt,
-                "diff": i_cnt - g_cnt,
+                "diff": i_cnt - expected_cnt,
             }
 
-            if g_cnt > i_cnt:
+            if i_cnt < expected_cnt:
                 finding["status"] = "missing"
                 missing_components.append(finding)
-            elif i_cnt > g_cnt:
+            elif i_cnt > expected_cnt:
                 finding["status"] = "extra"
                 extra_components.append(finding)
             else:
@@ -361,10 +391,16 @@ class StructuralAgent(BaseAgent):
         # 6. Build Rich Explanation combining YOLO + SSIM
         explanation_parts = []
         if missing_components:
-            missing_desc = ", ".join(f"{m['class_name']} missing ({m['golden_count']} vs {m['inspection_count']})" for m in missing_components)
+            missing_desc = ", ".join(
+                f"{m['class_name']} missing ({m.get('expected_count', m['golden_count'])} vs {m['inspection_count']})"
+                for m in missing_components
+            )
             explanation_parts.append(f"YOLO detected: {missing_desc}")
         if extra_components:
-            extra_desc = ", ".join(f"extra {e['class_name']} detected ({e['inspection_count']} vs {e['golden_count']})" for e in extra_components)
+            extra_desc = ", ".join(
+                f"extra {e['class_name']} detected ({e['inspection_count']} vs {e.get('expected_count', e['golden_count'])})"
+                for e in extra_components
+            )
             explanation_parts.append(f"YOLO detected: {extra_desc}")
 
         if ssim_defect:
@@ -402,6 +438,8 @@ class StructuralAgent(BaseAgent):
             "resized_for_comparison": resized_for_comparison,
             "yolo_enabled": self.enable_yolo and self._yolo_model is not None,
             "golden_detections_count": len(golden_components),
+            "expected_count": total_expected_count if (self._yolo_model is not None and component_findings) else None,
+            "detected_count": len(inspection_components) if (self._yolo_model is not None and component_findings) else None,
             "inspection_detections_count": len(inspection_components),
             "component_findings": component_findings,
             "missing_components": missing_components,

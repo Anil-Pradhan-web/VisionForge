@@ -11,6 +11,7 @@ Per VisionForge.md Section 4, Stage 5b:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -65,6 +66,14 @@ class LabelAgent(BaseAgent):
         """
         Compare golden ROI against inspection ROI using cv2.matchTemplate.
         """
+        return await asyncio.to_thread(self._analyze_sync, golden_roi, inspection_roi, roi_data)
+
+    def _analyze_sync(
+        self,
+        golden_roi: ImageSource,
+        inspection_roi: ImageSource,
+        roi_data: dict[str, Any],
+    ) -> AgentResult:
         # 1. Load images into OpenCV format
         golden_cv = load_cv_image(golden_roi)
         inspection_cv = load_cv_image(inspection_roi)

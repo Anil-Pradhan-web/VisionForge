@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -8,12 +9,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status as http_status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, get_db
-from app.core.security import get_current_user, require_roles
+from app.core.security import (
+    assert_inspection_access,
+    get_current_user,
+    get_current_user_read_or_cookie,
+    require_roles,
+)
 from app.models.inspection import Inspection, InspectionStatus, InspectionVerdict, ReviewDecision
 from app.models.user import User, UserRole
 from app.models.vendor import Vendor
@@ -26,11 +33,12 @@ from app.schemas.inspection import (
     InspectionResponse,
     InspectionReviewRequest,
 )
-from app.utils.file_utils import save_upload_file, validate_image_extension
+from app.utils.file_utils import UploadValidationError, save_upload_file, validate_image_extension
 
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 
-UPLOAD_DIR = "data/inspection_uploads"
+settings = get_settings()
+UPLOAD_DIR = settings.UPLOAD_DIR
 MAX_IMAGES_PER_INSPECTION = 6
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -45,17 +53,26 @@ async def _run_pipeline_background(inspection_id: UUID) -> None:
     Owns its own DB session. Request-scoped session is closed before
     background task runs — reusing it causes silent failures.
     """
+    if AsyncSessionLocal is None:
+        return
     async with AsyncSessionLocal() as session:
         try:
             await run_inspection_pipeline(inspection_id=inspection_id, db=session)
         except Exception as exc:
-            result = await session.execute(select(Inspection).where(Inspection.id == inspection_id))
-            inspection = result.scalar_one_or_none()
-            if inspection is not None:
-                inspection.status = InspectionStatus.FAILED
-                inspection.error_message = str(exc)[:2000]
-                inspection.updated_at = datetime.now(timezone.utc)
+            try:
+                await session.rollback()
+                await session.execute(
+                    update(Inspection)
+                    .where(Inspection.id == inspection_id)
+                    .values(
+                        status=InspectionStatus.FAILED,
+                        error_message=str(exc)[:2000],
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
                 await session.commit()
+            except Exception:
+                logger.exception("Failed persisting FAILED status for inspection %s", inspection_id)
             raise
 
 
@@ -98,9 +115,19 @@ async def create_inspection(
     saved_paths: list[str] = []
     try:
         for image in images:
-            saved_path = await save_upload_file(image, inspection_dir)
+            saved_path = await save_upload_file(
+                image,
+                inspection_dir,
+                max_bytes=settings.MAX_UPLOAD_SIZE_BYTES,
+                allowed_extensions=ALLOWED_EXTENSIONS,
+                max_pixels=settings.MAX_IMAGE_PIXELS,
+            )
             saved_paths.append(saved_path)
+    except UploadValidationError as exc:
+        shutil.rmtree(inspection_dir, ignore_errors=True)
+        raise HTTPException(exc.status_code, exc.detail) from exc
     except Exception as exc:
+        shutil.rmtree(inspection_dir, ignore_errors=True)
         raise HTTPException(http_status.HTTP_500_INTERNAL_SERVER_ERROR, f"Image save failed: {exc}") from exc
 
     inspection = Inspection(
@@ -117,9 +144,13 @@ async def create_inspection(
             "part_code": part_code.strip() if part_code else None,
         },
     )
-    db.add(inspection)
-    await db.commit()
-    await db.refresh(inspection)
+    try:
+        db.add(inspection)
+        await db.commit()
+        await db.refresh(inspection)
+    except Exception:
+        shutil.rmtree(inspection_dir, ignore_errors=True)
+        raise
 
     background_tasks.add_task(_run_pipeline_background, inspection.id)
 
@@ -148,6 +179,8 @@ async def list_inspections(
         selectinload(Inspection.vendor),
         selectinload(Inspection.golden_reference),
     )
+    if current_user.role != UserRole.ADMIN:
+        query = query.where(Inspection.created_by == current_user.id)
     if vendor_id is not None:
         query = query.where(Inspection.vendor_id == vendor_id)
     if status_filter is not None:
@@ -184,7 +217,35 @@ async def get_inspection(
     inspection = result.scalar_one_or_none()
     if inspection is None:
         raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection not found")
+    assert_inspection_access(inspection, current_user)
     return InspectionDetailResponse.model_validate(inspection)
+
+
+async def _assert_inspection_exists_and_accessible(
+    inspection_id: UUID,
+    db: AsyncSession,
+    current_user: User,
+) -> Inspection:
+    result = await db.execute(select(Inspection).where(Inspection.id == inspection_id))
+    inspection = result.scalar_one_or_none()
+    if inspection is None:
+        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection not found")
+    assert_inspection_access(inspection, current_user)
+    return inspection
+
+
+async def _get_progress_state_or_inspection(
+    inspection_id: UUID,
+    db: AsyncSession,
+    current_user: User,
+):
+    state = await inspection_state_registry.get(inspection_id)
+    if state is not None:
+        if current_user.role != UserRole.ADMIN:
+            await _assert_inspection_exists_and_accessible(inspection_id, db, current_user)
+        return state, None
+    inspection = await _assert_inspection_exists_and_accessible(inspection_id, db, current_user)
+    return None, inspection
 
 
 @router.get("/{inspection_id}/status")
@@ -194,15 +255,11 @@ async def get_inspection_status(
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """Lightweight polling endpoint returning real-time or completed stage progress."""
-    state = await inspection_state_registry.get(inspection_id)
+    state, inspection = await _get_progress_state_or_inspection(inspection_id, db, current_user)
     if state is not None:
         return state.progress()
 
-    result = await db.execute(select(Inspection).where(Inspection.id == inspection_id))
-    inspection = result.scalar_one_or_none()
-    if inspection is None:
-        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection not found")
-
+    assert inspection is not None
     is_done = inspection.status == InspectionStatus.COMPLETED
     is_failed = inspection.status == InspectionStatus.FAILED
     return {
@@ -219,12 +276,15 @@ async def get_inspection_status(
 @router.get("/{inspection_id}/events")
 async def stream_inspection_events(
     inspection_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_read_or_cookie),
 ):
     """
     Real-time Server-Sent Events (SSE) endpoint streaming stage progress (1/8 -> 8/8).
     Closes automatically with a 'verdict' event when the inspection completes.
     Uses independent session context to avoid closed-session dependency termination.
     """
+    await _get_progress_state_or_inspection(inspection_id, db, current_user)
     async def event_generator():
         sent_verdict = False
         max_checks = 120  # ~60 seconds timeout
@@ -308,7 +368,7 @@ async def approve_inspection(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
 ) -> InspectionResponse:
-    inspection = await _get_completed_inspection_or_404(inspection_id, db)
+    inspection = await _get_completed_inspection_or_404(inspection_id, db, current_user)
 
     return await _record_review(
         inspection,
@@ -327,7 +387,7 @@ async def override_inspection(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
 ) -> InspectionResponse:
-    inspection = await _get_completed_inspection_or_404(inspection_id, db)
+    inspection = await _get_completed_inspection_or_404(inspection_id, db, current_user)
     if not (payload.reviewer_comment or "").strip():
         raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "Override requires a reviewer comment")
 
@@ -341,11 +401,12 @@ async def override_inspection(
     )
 
 
-async def _get_completed_inspection_or_404(inspection_id: UUID, db: AsyncSession) -> Inspection:
-    result = await db.execute(select(Inspection).where(Inspection.id == inspection_id))
-    inspection = result.scalar_one_or_none()
-    if inspection is None:
-        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection not found")
+async def _get_completed_inspection_or_404(
+    inspection_id: UUID,
+    db: AsyncSession,
+    current_user: User,
+) -> Inspection:
+    inspection = await _assert_inspection_exists_and_accessible(inspection_id, db, current_user)
     if inspection.status != InspectionStatus.COMPLETED:
         raise HTTPException(
             http_status.HTTP_409_CONFLICT,
@@ -437,7 +498,7 @@ async def review_inspection(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
 ) -> InspectionResponse:
-    inspection = await _get_completed_inspection_or_404(inspection_id, db)
+    inspection = await _get_completed_inspection_or_404(inspection_id, db, current_user)
 
     decision = _normalise_review_decision(payload.review_decision)
     if decision is None:

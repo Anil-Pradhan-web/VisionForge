@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -51,21 +52,23 @@ class JudgeVerdictResponse(BaseModel):
     def normalize_confidence(cls, v: Any) -> float:
         try:
             val = float(v)
+            if not math.isfinite(val):
+                return 0.50
             if val > 1.0 and val <= 100.0:
                 return val / 100.0
             return max(0.0, min(1.0, val))
         except (ValueError, TypeError):
-            return 0.90
+            return 0.50
 
     @field_validator("verdict", mode="before")
     @classmethod
     def normalize_verdict(cls, v: Any) -> str:
         s = str(v).strip().lower()
-        if "reject" in s or "quarantine" in s or "fail" in s:
+        if any(tok in s for tok in ("reject", "quarantine", "fail", "counterfeit")):
             return "reject"
-        if "review" in s or "verify" in s or "borderline" in s or "warn" in s:
-            return "review"
-        return "accept"
+        if any(tok in s for tok in ("accept", "pass", "clean", "genuine", "approve")):
+            return "accept"
+        return "review"
 
     @field_validator("recommendations", mode="before")
     @classmethod
@@ -183,6 +186,9 @@ def _build_judge_prompt(state: InspectionState) -> list[LLMMessage]:
         "fraud_score": fused.get("fraud_score", 0.0),
         "primary_category": fused.get("primary_category", "clean"),
         "detected_issues": fused.get("detected_issues", []),
+        "incomplete_coverage": fused.get("incomplete_coverage", False),
+        "failed_agents_count": fused.get("failed_agents_count", 0),
+        "degraded_offline": getattr(mem, "degraded_offline", False),
         "agent_findings": agent_findings,
         "roi_summaries": fused.get("roi_summaries", []),
     }
@@ -195,12 +201,13 @@ def _build_judge_prompt(state: InspectionState) -> list[LLMMessage]:
         "- 'reject': Confirmed hardware counterfeit, missing/extra components, tampered serial number, "
         "or significant structural deviation.\n"
         "- 'review': Borderline anomaly, hardware category mismatch (e.g. declared motherboard but visual match is RAM), "
-        "minor solder bridge risk, low template match, or unverified vendor.\n"
-        "- 'accept': All components and identifiers match golden engineering reference within tolerance.\n"
+        "minor solder bridge risk, low template match, incomplete agent coverage, or unverified vendor.\n"
+        "- 'accept': All components and identifiers match golden engineering reference within tolerance AND incomplete_coverage is false.\n"
         "- If hardware_category_mismatch is true, explain clearly that the operator declared one hardware type but visual intelligence "
         "matched another, and recommend 'review' to verify intake classification.\n"
-        "Be extremely specific in root_cause_reasoning, citing exact component names, serial mismatches, "
-        "or visual anomalies so quality engineers understand the exact defect.\n"
+        "GROUNDING RULES (CRITICAL):\n"
+        "- Cite ONLY component types, ROI names, serial values, counts, and metrics explicitly present in the input JSON. "
+        "Never invent component designators (like C14), lot numbers, or measurements not reported in the evidence.\n"
         "LANGUAGE RULES (very important):\n"
         "- Write root_cause_reasoning in clear, simple, plain English sentences that anyone can read. "
         "Imagine explaining the problem to a non-technical shop-floor worker.\n"
@@ -277,7 +284,8 @@ def _rule_based_fallback_verdict(state: InspectionState) -> JudgeVerdictResponse
             root_cause_reasoning=(
                 f"A hardware category mismatch was detected. The operator declared '{declared}', "
                 f"but visual intelligence identified a '{matched}' module. "
-                "Manual review is required to verify intake classification."
+                "Manual review is required to verify intake classification. "
+                "[Offline deterministic rule evaluation — cloud LLM unavailable]"
             ),
             recommendations=[
                 "Confirm physical component part code on the intake tray",
@@ -285,15 +293,16 @@ def _rule_based_fallback_verdict(state: InspectionState) -> JudgeVerdictResponse
             ],
         )
 
-    if fraud_prob >= 0.30 or state.memory.authenticity_flagged:
-        defect_details = ". ".join(all_findings[:3]) if all_findings else "Some variance was found in the board"
+    if fraud_prob >= 0.30 or state.memory.authenticity_flagged or fused.get("incomplete_coverage"):
+        defect_details = ". ".join(all_findings[:3]) if all_findings else "Some variance or incomplete coverage was observed"
         return JudgeVerdictResponse(
             verdict="review",
             confidence=0.78,
             fraud_category=category,
             root_cause_reasoning=(
-                f"Minor issue detected on this board. {defect_details}. "
-                f"Fraud risk is {fraud_prob*100:.1f}%. A Quality Assurance Lead should verify this manually."
+                f"Manual review recommended on this board. {defect_details}. "
+                f"Fraud risk is {fraud_prob*100:.1f}%. A Quality Assurance Lead should verify this manually. "
+                "[Offline deterministic rule evaluation — cloud LLM unavailable]"
             ),
             recommendations=[
                 "Perform high-magnification optical inspection on target ROIs",
@@ -303,12 +312,12 @@ def _rule_based_fallback_verdict(state: InspectionState) -> JudgeVerdictResponse
 
     return JudgeVerdictResponse(
         verdict="accept",
-        confidence=0.95,
+        confidence=0.85,
         fraud_category="clean",
         root_cause_reasoning=(
-            "All inspected areas match the golden engineering specification. "
-            "Every component is present and correctly placed, the serial markings and labels are genuine, "
-            "and the surface quality is within the allowed tolerance."
+            "All locally inspected areas match the golden engineering specification within tolerance. "
+            "Every checked component, serial marking, and label surface conformed locally. "
+            "[Offline deterministic rule evaluation — cloud LLM unavailable]"
         ),
         recommendations=["Release batch to production assembly / fulfillment"],
     )
@@ -350,6 +359,11 @@ async def run_judge(state: InspectionState) -> StageResult:
         )
         verdict_response = _rule_based_fallback_verdict(state)
         used_offline_fallback = True
+        reasons = list(state.memory.offline_reasons)
+        reason_entry = f"stage7_judge: {exc}"
+        if reason_entry not in reasons:
+            reasons.append(reason_entry)
+        await state.memory.update(degraded_offline=True, offline_reasons=reasons)
 
     # Update WorkingMemory
     await state.memory.update(
@@ -366,6 +380,7 @@ async def run_judge(state: InspectionState) -> StageResult:
         "root_cause_reasoning": verdict_response.root_cause_reasoning,
         "recommendations": verdict_response.recommendations,
         "used_offline_fallback": used_offline_fallback,
+        "degraded_offline": getattr(state.memory, "degraded_offline", False),
     }
 
     stage_status = "flagged" if verdict_response.verdict in ("reject", "review") else "passed"

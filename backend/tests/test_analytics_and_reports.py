@@ -6,10 +6,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from httpx import ASGITransport
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.database import Base, get_db
+from app.core.security import get_current_user, get_current_user_read_or_cookie, hash_password
 from app.main import app
 from app.models.inspection import (
     Inspection,
@@ -52,57 +52,83 @@ def operator_user():
     )
 
 
+async def _setup_sqlite_analytics_db():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    return engine, session_factory
+
+
 @pytest.mark.asyncio
 async def test_analytics_summary_empty(admin_user):
-    mock_db = AsyncMock(spec=AsyncSession)
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.all.return_value = []
-    mock_db.execute.return_value = mock_result
-
-    res = await analytics_service.get_summary_metrics(mock_db, admin_user)
-    assert res.total_inspections == 0
-    assert res.fraud_detected_count == 0
-    assert res.fraud_rate_pct == 0.0
+    engine, session_factory = await _setup_sqlite_analytics_db()
+    try:
+        async with session_factory() as db:
+            res = await analytics_service.get_summary_metrics(db, admin_user)
+            assert res.total_inspections == 0
+            assert res.fraud_detected_count == 0
+            assert res.fraud_rate_pct == 0.0
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
 async def test_analytics_summary_with_records(admin_user):
-    insp1 = Inspection(
-        id=uuid.uuid4(),
-        case_number="CASE-1",
-        vendor_id=uuid.uuid4(),
-        location="Site A",
-        status=InspectionStatus.COMPLETED,
-        verdict=InspectionVerdict.ACCEPT,
-        policy_action=PolicyAction.ACCEPT,
-        fraud_probability=0.05,
-        judge_confidence=0.96,
-        created_by=admin_user.id,
-    )
-    insp2 = Inspection(
-        id=uuid.uuid4(),
-        case_number="CASE-2",
-        vendor_id=uuid.uuid4(),
-        location="Site B",
-        status=InspectionStatus.COMPLETED,
-        verdict=InspectionVerdict.REJECT,
-        policy_action=PolicyAction.QUARANTINE,
-        fraud_probability=0.88,
-        judge_confidence=0.92,
-        created_by=admin_user.id,
-    )
+    engine, session_factory = await _setup_sqlite_analytics_db()
+    try:
+        async with session_factory() as db:
+            admin = User(
+                id=admin_user.id,
+                email=admin_user.email,
+                full_name=admin_user.full_name,
+                hashed_password=hash_password("Pass123!"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+            vendor = Vendor(name="Vendor A", site_name="Plant A", code="VA-01")
+            db.add_all([admin, vendor])
+            await db.commit()
+            await db.refresh(vendor)
 
-    mock_db = AsyncMock(spec=AsyncSession)
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.all.return_value = [insp1, insp2]
-    mock_db.execute.return_value = mock_result
+            insp1 = Inspection(
+                case_number="CASE-1",
+                vendor_id=vendor.id,
+                location="Site A",
+                image_paths=["uploads/1.png"],
+                image_count=1,
+                status=InspectionStatus.COMPLETED,
+                verdict=InspectionVerdict.ACCEPT,
+                policy_action=PolicyAction.ACCEPT,
+                fraud_probability=0.05,
+                judge_confidence=0.96,
+                created_by=admin.id,
+            )
+            insp2 = Inspection(
+                case_number="CASE-2",
+                vendor_id=vendor.id,
+                location="Site B",
+                image_paths=["uploads/2.png"],
+                image_count=1,
+                status=InspectionStatus.COMPLETED,
+                verdict=InspectionVerdict.REJECT,
+                policy_action=PolicyAction.QUARANTINE,
+                fraud_probability=0.88,
+                judge_confidence=0.92,
+                created_by=admin.id,
+            )
+            db.add_all([insp1, insp2])
+            await db.commit()
 
-    res = await analytics_service.get_summary_metrics(mock_db, admin_user)
-    assert res.total_inspections == 2
-    assert res.fraud_detected_count == 1
-    assert res.accepted_count == 1
-    assert res.quarantined_count == 1
-    assert res.fraud_rate_pct == 50.0
+            res = await analytics_service.get_summary_metrics(db, admin_user)
+            assert res.total_inspections == 2
+            assert res.fraud_detected_count == 1
+            assert res.accepted_count == 1
+            assert res.quarantined_count == 1
+            assert res.fraud_rate_pct == 50.0
+            assert res.avg_confidence_pct == 94.0
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -122,17 +148,44 @@ async def test_analytics_by_operator_rbac_forbidden_for_operator(operator_user):
 
 @pytest.mark.asyncio
 async def test_analytics_by_operator_allowed_for_admin(admin_user):
-    mock_db = AsyncMock(spec=AsyncSession)
-    mock_result = MagicMock()
-    mock_result.all.return_value = [
-        (admin_user.id, admin_user.full_name, admin_user.email, uuid.uuid4(), ReviewDecision.APPROVED)
-    ]
-    mock_db.execute.return_value = mock_result
+    engine, session_factory = await _setup_sqlite_analytics_db()
 
-    app.dependency_overrides[get_current_user] = lambda: admin_user
-    app.dependency_overrides[get_db] = lambda: mock_db
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
 
     try:
+        async with session_factory() as db:
+            admin = User(
+                id=admin_user.id,
+                email=admin_user.email,
+                full_name=admin_user.full_name,
+                hashed_password=hash_password("Pass123!"),
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+            vendor = Vendor(name="Vendor O", site_name="Plant O", code="VO-01")
+            db.add_all([admin, vendor])
+            await db.commit()
+            await db.refresh(vendor)
+
+            insp = Inspection(
+                case_number="CASE-OP-1",
+                vendor_id=vendor.id,
+                location="Site O",
+                image_paths=["uploads/op.png"],
+                image_count=1,
+                status=InspectionStatus.COMPLETED,
+                verdict=InspectionVerdict.ACCEPT,
+                review_decision=ReviewDecision.APPROVED,
+                created_by=admin.id,
+            )
+            db.add(insp)
+            await db.commit()
+
+        app.dependency_overrides[get_current_user] = lambda: admin_user
+        app.dependency_overrides[get_db] = override_get_db
+
         transport = ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/api/v1/analytics/by-operator")
@@ -143,17 +196,19 @@ async def test_analytics_by_operator_allowed_for_admin(admin_user):
             assert data["items"][0]["approved_count"] == 1
     finally:
         app.dependency_overrides.clear()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
 async def test_reports_list_endpoint(admin_user):
-    mock_db = AsyncMock(spec=AsyncSession)
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.all.return_value = []
-    mock_db.execute.return_value = mock_result
+    engine, session_factory = await _setup_sqlite_analytics_db()
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
 
     app.dependency_overrides[get_current_user] = lambda: admin_user
-    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_db] = override_get_db
 
     try:
         transport = ASGITransport(app=app)
@@ -165,6 +220,7 @@ async def test_reports_list_endpoint(admin_user):
             assert data["items"] == []
     finally:
         app.dependency_overrides.clear()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -203,6 +259,7 @@ async def test_inspection_events_sse_stream(admin_user):
 
     mock_db = AsyncMock(spec=AsyncSession)
     app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user_read_or_cookie] = lambda: admin_user
 
     try:
         transport = ASGITransport(app=app)

@@ -50,6 +50,32 @@ def evaluate_policy_action(state: InspectionState) -> tuple[PolicyAction, str, d
             {"rule_triggered": "QUALITY_CHECK_FAILED", "quality_passed": False},
         )
 
+    # Rule 1b: Stage 2 Hard-Block -> QUARANTINE
+    auth_res = mem.last_stage_result(PipelineStageName.AUTHENTICITY)
+    if auth_res is not None and auth_res.status == "failed":
+        auth_err = auth_res.error or "Image authenticity hard-block threshold breached"
+        return (
+            PolicyAction.QUARANTINE,
+            f"Authenticity verification failed ({auth_err}). Quarantining submission for forensic review.",
+            {
+                "rule_triggered": "AUTHENTICITY_HARD_BLOCK",
+                "authenticity_score": mem.authenticity_score,
+            },
+        )
+
+    # Rule 1c: Stage 3 Unresolved / Missing Golden Match -> VENDOR_VERIFICATION
+    ref_res = mem.last_stage_result(PipelineStageName.REFERENCE_MATCH)
+    if ref_res is not None and ref_res.status in ("failed", "flagged"):
+        ref_err = ref_res.error or "Reference match could not verify part against golden catalog"
+        return (
+            PolicyAction.VENDOR_VERIFICATION,
+            f"Reference verification unresolved ({ref_err}). Held for manual QA & vendor verification.",
+            {
+                "rule_triggered": "REFERENCE_MATCH_UNRESOLVED",
+                "reference_status": ref_res.status,
+            },
+        )
+
     # Rule 2: Confirmed Defect / Counterfeit -> QUARANTINE
     critical_categories = {"missing_components", "counterfeit_rework", "tampered_serial"}
     category = mem.fraud_category or fused.get("primary_category", "clean")
@@ -75,27 +101,45 @@ def evaluate_policy_action(state: InspectionState) -> tuple[PolicyAction, str, d
 
     # Rule 3: Borderline Anomaly / Verification -> VENDOR_VERIFICATION
     category_mismatch = getattr(mem, "hardware_category_mismatch", False)
+    exec_res = mem.last_stage_result(PipelineStageName.EVIDENCE_EXECUTION)
+    agent_failures = int((exec_res.data or {}).get("agent_failures", 0)) if (exec_res and isinstance(exec_res.data, dict)) else 0
+    incomplete_coverage = bool(
+        fused.get("incomplete_coverage")
+        or (exec_res is not None and (exec_res.status == "failed" or agent_failures > 0))
+    )
+
     if (
         judge_verdict == "review"
         or category_mismatch
+        or incomplete_coverage
         or fraud_prob >= 0.30
         or authenticity_flagged
         or fused.get("fraud_score", 0.0) >= 30.0
     ):
-        explanation = (
-            f"Hardware category mismatch detected (declared '{getattr(mem, 'declared_product_type', 'unknown')}' "
-            f"vs visual match '{mem.product_type}'). Part held for secondary verification."
-            if category_mismatch
-            else f"Borderline anomaly detected (fraud probability: {fraud_prob*100:.1f}%). Part held for secondary inspection and vendor lot verification."
-        )
+        if category_mismatch:
+            explanation = (
+                f"Hardware category mismatch detected (declared '{getattr(mem, 'declared_product_type', 'unknown')}' "
+                f"vs visual match '{mem.product_type}'). Part held for secondary verification."
+            )
+        elif incomplete_coverage:
+            explanation = (
+                "One or more inspection agents failed to complete coverage. "
+                "Part held for manual verification rather than auto-approval."
+            )
+        else:
+            explanation = (
+                f"Borderline anomaly detected (fraud probability: {fraud_prob*100:.1f}%). "
+                "Part held for secondary inspection and vendor lot verification."
+            )
         return (
             PolicyAction.VENDOR_VERIFICATION,
             explanation,
             {
-                "rule_triggered": "BORDERLINE_REVIEW_REQUIRED",
+                "rule_triggered": "INCOMPLETE_COVERAGE" if incomplete_coverage else "BORDERLINE_REVIEW_REQUIRED",
                 "fraud_probability": fraud_prob,
                 "authenticity_flagged": authenticity_flagged,
                 "hardware_category_mismatch": category_mismatch,
+                "incomplete_coverage": incomplete_coverage,
             },
         )
 

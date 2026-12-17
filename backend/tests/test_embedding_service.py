@@ -180,3 +180,32 @@ def test_generate_for_index_empty_index_falls_to_clip(service):
     vec, provider = service.generate_embedding_for_index(_FakeImage())
     assert provider == "clip" and vec.shape[0] == DIM
 
+
+def test_embed_gemini_sends_header_not_query_key(monkeypatch):
+    import httpx
+    from PIL import Image
+    import app.services.embedding_service as emb_mod
+
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"embedding": {"values": [1.0, 0.0, 0.0]}}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers or {}
+        return _Resp()
+
+    monkeypatch.setattr(emb_mod.settings, "GEMINI_API_KEY", "test-embed-secret")
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    real_svc = EmbeddingService()
+    vec = real_svc._generate_gemini_embedding(Image.new("RGB", (32, 32), color="blue"))
+    assert vec.shape == (3,)
+    assert "key=" not in captured["url"]
+    assert captured["headers"].get("x-goog-api-key") == "test-embed-secret"
+

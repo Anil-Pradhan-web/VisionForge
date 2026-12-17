@@ -61,15 +61,18 @@ export const VerdictBanner = ({
     Icon = AlertTriangle;
   }
 
-  const confidenceScore = confidence != null ? (Number(confidence) * 100).toFixed(1) : '95.0';
-  const fraudScorePct =
-    fraudProbability != null
-      ? (Number(fraudProbability) * 100).toFixed(1)
-      : isAccept
-      ? '3.5'
-      : isQuarantine
-      ? '88.4'
-      : '45.0';
+  const numericConfidence =
+    confidence != null && Number.isFinite(Number(confidence)) ? Number(confidence) : null;
+  const numericFraudProb =
+    fraudProbability != null && Number.isFinite(Number(fraudProbability))
+      ? Number(fraudProbability)
+      : null;
+
+  const confidencePct = numericConfidence != null ? Math.max(0, Math.min(100, numericConfidence * 100)) : null;
+  const fraudPct = numericFraudProb != null ? Math.max(0, Math.min(100, numericFraudProb * 100)) : null;
+
+  const confidenceDisplay = confidencePct != null ? `${confidencePct.toFixed(1)}%` : 'N/A';
+  const fraudDisplay = fraudPct != null ? `${fraudPct.toFixed(1)}%` : 'N/A';
 
   const toast = useToast();
   const [downloadingPdf, setDownloadingPdf] = useState(false);
@@ -177,25 +180,29 @@ export const VerdictBanner = ({
             </div>
             <div
               className={`text-2xl sm:text-3xl font-black font-telemetry mt-1 ${
-                Number(fraudScorePct) > 60
+                fraudPct == null
+                  ? 'text-slate-400'
+                  : fraudPct > 60
                   ? 'text-rose-400'
-                  : Number(fraudScorePct) > 25
+                  : fraudPct > 25
                   ? 'text-amber-400'
                   : 'text-emerald-400'
               }`}
             >
-              {fraudScorePct}%
+              {fraudDisplay}
             </div>
             <div className="w-full bg-slate-800 rounded-full h-1.5 mt-2 overflow-hidden">
               <div
                 className={`h-full rounded-full ${
-                  Number(fraudScorePct) > 60
+                  fraudPct == null
+                    ? 'bg-slate-600'
+                    : fraudPct > 60
                     ? 'bg-rose-500'
-                    : Number(fraudScorePct) > 25
+                    : fraudPct > 25
                     ? 'bg-amber-400'
                     : 'bg-emerald-400'
                 }`}
-                style={{ width: `${Math.min(100, Math.max(5, Number(fraudScorePct)))}%` }}
+                style={{ width: `${fraudPct != null ? Math.max(5, fraudPct) : 0}%` }}
               />
             </div>
           </div>
@@ -207,12 +214,12 @@ export const VerdictBanner = ({
               <span>Confidence</span>
             </div>
             <div className="text-2xl sm:text-3xl font-black text-white font-telemetry mt-1">
-              {confidenceScore}%
+              {confidenceDisplay}
             </div>
             <div className="w-full bg-slate-800 rounded-full h-1.5 mt-2 overflow-hidden">
               <div
                 className="h-full rounded-full bg-cyan-400"
-                style={{ width: `${confidenceScore}%` }}
+                style={{ width: `${confidencePct ?? 0}%` }}
               />
             </div>
           </div>

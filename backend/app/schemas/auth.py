@@ -15,6 +15,9 @@ class UserRegister(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=1, max_length=255)
+
+
+class AdminUserCreate(UserRegister):
     role: UserRole = Field(default=UserRole.OPERATOR)
 
 

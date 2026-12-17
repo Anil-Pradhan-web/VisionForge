@@ -81,8 +81,11 @@ export const usePipelineSSE = (inspectionId, onComplete) => {
         setDetail(formattedDetail);
       }
       if (data.status === 'completed') {
-        setCompletedStages([1, 2, 3, 4, 5, 6, 7, 8]);
-        setCurrentStage(8);
+        const endStage = Math.max(1, Math.min(8, Number(data.stage) || 8));
+        setCompletedStages(Array.from({ length: endStage }, (_, idx) => idx + 1));
+        setCurrentStage(endStage);
+      } else {
+        setError(formattedDetail || 'Inspection pipeline failed');
       }
       setIsDone(true);
       isDoneRef.current = true;
@@ -139,15 +142,25 @@ export const usePipelineSSE = (inspectionId, onComplete) => {
   useEffect(() => {
     if (!inspectionId) return;
 
+    let cancelled = false;
     isDoneRef.current = false;
     setIsDone(false);
     setStatus('running');
+    setCurrentStage(1);
+    setStageName('quality_check');
+    setCompletedStages([]);
+    setVerdict(null);
+    setPolicyAction(null);
+    setError(null);
+    setDetail(null);
 
-    const sseUrl = `/api/v1/inspections/${inspectionId}/events`;
-    const eventSource = new EventSource(sseUrl);
+    const apiBase = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
+    const sseUrl = `${apiBase}/inspections/${inspectionId}/events`;
+    const eventSource = new EventSource(sseUrl, { withCredentials: true });
     eventSourceRef.current = eventSource;
 
     eventSource.onmessage = (event) => {
+      if (cancelled) return;
       try {
         const data = JSON.parse(event.data);
         handleProgressData(data);
@@ -157,6 +170,7 @@ export const usePipelineSSE = (inspectionId, onComplete) => {
     };
 
     eventSource.addEventListener('verdict', (event) => {
+      if (cancelled) return;
       try {
         const data = JSON.parse(event.data);
         handleProgressData(data);
@@ -170,12 +184,14 @@ export const usePipelineSSE = (inspectionId, onComplete) => {
     eventSource.onerror = () => {
       // Degrade to polling on SSE failure/closure
       eventSource.close();
-      if (!isDoneRef.current) {
+      if (!cancelled && !isDoneRef.current) {
         startPolling();
       }
     };
 
     return () => {
+      cancelled = true;
+      isDoneRef.current = true;
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;

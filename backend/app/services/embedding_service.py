@@ -1,6 +1,8 @@
 import base64
 import json
 import logging
+import re
+import threading
 from io import BytesIO
 from pathlib import Path
 
@@ -26,6 +28,16 @@ PROVIDER_DIMS: dict[str, int] = {
 }
 
 
+def _redact_url_secret(text: str) -> str:
+    return re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", text)
+
+
+def _clip_companion_path(path: Path) -> Path:
+    if path.suffix in (".index", ".faiss"):
+        return path.with_name(f"{path.stem}.clip{path.suffix}")
+    return Path(f"{path}.clip.index")
+
+
 class EmbeddingDimensionMismatch(Exception):
     """Raised when a query/index embedding dimension doesn't match the index."""
 
@@ -42,7 +54,7 @@ class EmbeddingService:
     corrupt a 3072-dim index with a 512-dim vector.
     """
 
-    def __init__(self, clip_model_name: str = "ViT-B-32"):
+    def __init__(self, clip_model_name: str = "ViT-B-32", create_fallback: bool = True):
         self.clip_model_name = clip_model_name
         self.clip_model = None
         self.clip_preprocess = None
@@ -52,25 +64,33 @@ class EmbeddingService:
         self._dimension: int = 3072
         self._raw_embeddings: list[np.ndarray] = []
         self._provider: str | None = None
+        self._lock = threading.RLock()
+        self._clip_fallback: EmbeddingService | None = (
+            EmbeddingService(clip_model_name=clip_model_name, create_fallback=False)
+            if create_fallback
+            else None
+        )
 
     def load_clip_model(self) -> None:
-        """Lazy-load local OpenCLIP model on first use."""
+        """Lazy-load local OpenCLIP model on first use (thread-safe)."""
         if self.clip_model is not None:
             return
+        with self._lock:
+            if self.clip_model is not None:
+                return
+            import open_clip
 
-        import open_clip
+            name = self.clip_model_name
+            if "vit-base-patch32" in name.lower() or "b-32" in name.lower():
+                name = "ViT-B-32"
 
-        name = self.clip_model_name
-        if "vit-base-patch32" in name.lower() or "b-32" in name.lower():
-            name = "ViT-B-32"
-
-        logger.info("Loading local OpenCLIP model: %s", name)
-        self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
-            name, pretrained="openai"
-        )
-        self.clip_tokenizer = open_clip.get_tokenizer(name)
-        self.clip_model.eval()
-        logger.info("Local OpenCLIP model loaded successfully")
+            logger.info("Loading local OpenCLIP model: %s", name)
+            self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
+                name, pretrained="openai"
+            )
+            self.clip_tokenizer = open_clip.get_tokenizer(name)
+            self.clip_model.eval()
+            logger.info("Local OpenCLIP model loaded successfully")
 
     def _generate_clip_embedding(self, image: Image.Image) -> np.ndarray:
         """Generate a normalized 512-dim embedding using local OpenCLIP."""
@@ -83,6 +103,8 @@ class EmbeddingService:
 
     def _generate_gemini_embedding(self, image: Image.Image, timeout: float = 6.0) -> np.ndarray:
         """Generate a normalized 3072-dim embedding using Google Gemini (1 attempt)."""
+        import httpx
+
         if not settings.GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is not configured")
 
@@ -90,7 +112,11 @@ class EmbeddingService:
         image.convert("RGB").save(buf, format="JPEG", quality=90)
         img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-        url = f"{settings.GEMINI_BASE_URL.rstrip('/')}/models/{settings.GEMINI_EMBEDDING_MODEL}:embedContent?key={settings.GEMINI_API_KEY}"
+        url = f"{settings.GEMINI_BASE_URL.rstrip('/')}/models/{settings.GEMINI_EMBEDDING_MODEL}:embedContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": settings.GEMINI_API_KEY,
+        }
         payload = {
             "model": f"models/{settings.GEMINI_EMBEDDING_MODEL}",
             "content": {
@@ -105,11 +131,12 @@ class EmbeddingService:
             },
         }
 
-        import httpx
-
-        resp = httpx.post(url, json=payload, timeout=timeout)
+        try:
+            resp = httpx.post(url, json=payload, headers=headers, timeout=timeout)
+        except Exception as exc:
+            raise RuntimeError(_redact_url_secret(f"Gemini embedding request failed: {exc}")) from exc
         if resp.status_code != 200:
-            raise RuntimeError(f"Gemini API returned status {resp.status_code}: {resp.text[:200]}")
+            raise RuntimeError(_redact_url_secret(f"Gemini API returned status {resp.status_code}: {resp.text[:200]}"))
 
         values = resp.json().get("embedding", {}).get("values", [])
         if not values:
@@ -133,7 +160,8 @@ class EmbeddingService:
                 return vec
             except Exception as exc:
                 logger.warning(
-                    "Gemini embedding 1-shot attempt failed (%s). Falling back to OpenCLIP.", exc
+                    "Gemini embedding 1-shot attempt failed (%s). Falling back to OpenCLIP.",
+                    _redact_url_secret(str(exc)),
                 )
 
         return self._generate_clip_embedding(image)
@@ -228,67 +256,108 @@ class EmbeddingService:
         FAISS IndexFlatIP cannot delete in place, so the index is rebuilt from
         the retained raw embeddings. Returns True if the id was found+removed.
         """
-        if id_str not in self._id_map:
-            return False
+        with self._lock:
+            if id_str not in self._id_map:
+                removed = False
+            else:
+                keep = [
+                    (vec, iid)
+                    for vec, iid in zip(self._raw_embeddings, self._id_map)
+                    if iid != id_str
+                ]
+                if not keep:
+                    self._index = None
+                    self._id_map = []
+                    self._raw_embeddings = []
+                    self._provider = None
+                    logger.info("Index emptied after removing %s", id_str)
+                    removed = True
+                else:
+                    vectors = np.vstack([v for v, _ in keep]).astype(np.float32)
+                    remaining_ids = [iid for _, iid in keep]
+                    self.build_index(vectors, remaining_ids, provider=self._provider or "clip")
+                    logger.info("Removed %s from index; rebuilt with %d vectors", id_str, len(remaining_ids))
+                    removed = True
+        if self._clip_fallback is not None:
+            self._clip_fallback.remove_from_index(id_str)
+        return removed
 
-        keep = [
-            (vec, iid)
-            for vec, iid in zip(self._raw_embeddings, self._id_map)
-            if iid != id_str
-        ]
-        if not keep:
-            self._index = None
-            self._id_map = []
-            self._raw_embeddings = []
-            self._provider = None
-            logger.info("Index emptied after removing %s", id_str)
-            return True
+    def sync_clip_fallback_add(self, image: Image.Image, id_str: str) -> None:
+        """Index a golden image into the companion 512D OpenCLIP fallback index."""
+        if self._clip_fallback is None:
+            return
+        vec = self._generate_clip_embedding(image)
+        self._clip_fallback.add_to_index(vec, id_str, provider="clip")
 
-        vectors = np.vstack([v for v, _ in keep]).astype(np.float32)
-        remaining_ids = [iid for _, iid in keep]
-        self.build_index(vectors, remaining_ids, provider=self._provider or "clip")
-        logger.info("Removed %s from index; rebuilt with %d vectors", id_str, len(remaining_ids))
-        return True
+    def rebuild_clip_fallback(self, references: list[tuple[str, str]]) -> int:
+        """Rebuild the local 512D OpenCLIP fallback index from on-disk golden image paths."""
+        if self._clip_fallback is None:
+            return 0
+        from app.utils.image_utils import load_pil_image
+
+        embeddings: list[np.ndarray] = []
+        ids: list[str] = []
+        for image_path, golden_id in references:
+            try:
+                pil_img = load_pil_image(image_path)
+                vec = self._generate_clip_embedding(pil_img)
+                embeddings.append(vec)
+                ids.append(golden_id)
+            except Exception as exc:
+                logger.warning("Skipping CLIP fallback entry %s (%s): %s", golden_id, image_path, exc)
+        if not embeddings:
+            return 0
+        self._clip_fallback.build_index(np.vstack(embeddings).astype(np.float32), ids, provider="clip")
+        return len(ids)
+
+    def search_clip_fallback(self, image: Image.Image, k: int = 5) -> list[tuple[str, float]]:
+        """Query the companion 512D OpenCLIP fallback index without network access."""
+        if self._clip_fallback is None or self._clip_fallback.index_size == 0:
+            return []
+        vec = self._generate_clip_embedding(image)
+        return self._clip_fallback.search(vec, k=k)
 
     def build_index(
         self, embeddings: np.ndarray, ids: list[str], provider: str | None = None
     ) -> None:
         """Build a new index from a batch of embeddings."""
-        self._dimension = embeddings.shape[1]
-        self._id_map = list(ids)
-        self._raw_embeddings = [vec / np.linalg.norm(vec) for vec in embeddings]
-        self._provider = provider or self._provider
-        if faiss is not None:
-            self._index = faiss.IndexFlatIP(self._dimension)
-            vecs = embeddings.copy()
-            faiss.normalize_L2(vecs)
-            self._index.add(vecs)
-            logger.info(
-                "FAISS index built with %d vectors (dim=%d, provider=%s)",
-                len(ids), self._dimension, self._provider,
-            )
-        else:
-            logger.info("Numpy Vector index built with %d vectors (dim=%d)", len(ids), self._dimension)
+        with self._lock:
+            self._dimension = embeddings.shape[1]
+            self._id_map = list(ids)
+            self._raw_embeddings = [vec / np.linalg.norm(vec) for vec in embeddings]
+            self._provider = provider or self._provider
+            if faiss is not None:
+                self._index = faiss.IndexFlatIP(self._dimension)
+                vecs = embeddings.copy()
+                faiss.normalize_L2(vecs)
+                self._index.add(vecs)
+                logger.info(
+                    "FAISS index built with %d vectors (dim=%d, provider=%s)",
+                    len(ids), self._dimension, self._provider,
+                )
+            else:
+                logger.info("Numpy Vector index built with %d vectors (dim=%d)", len(ids), self._dimension)
 
     def add_to_index(
         self, embedding: np.ndarray, id_str: str, provider: str | None = None
     ) -> None:
         """Add a single embedding to the existing index (dimension-guarded)."""
-        self._validate_dim(embedding, f"add_to_index({id_str})")
-        if self._provider is None and provider:
-            self._provider = provider
+        with self._lock:
+            self._validate_dim(embedding, f"add_to_index({id_str})")
+            if self._provider is None and provider:
+                self._provider = provider
 
-        norm_vec = embedding / np.linalg.norm(embedding)
-        self._raw_embeddings.append(norm_vec)
-        self._id_map.append(id_str)
-        self._dimension = embedding.shape[0]
+            norm_vec = embedding / np.linalg.norm(embedding)
+            self._raw_embeddings.append(norm_vec)
+            self._id_map.append(id_str)
+            self._dimension = embedding.shape[0]
 
-        if faiss is not None:
-            if self._index is None:
-                self._index = faiss.IndexFlatIP(self._dimension)
-            vec = embedding.reshape(1, -1).astype(np.float32)
-            faiss.normalize_L2(vec)
-            self._index.add(vec)
+            if faiss is not None:
+                if self._index is None:
+                    self._index = faiss.IndexFlatIP(self._dimension)
+                vec = embedding.reshape(1, -1).astype(np.float32)
+                faiss.normalize_L2(vec)
+                self._index.add(vec)
 
     def search(self, query_embedding: np.ndarray, k: int = 5) -> list[tuple[str, float]]:
         """
@@ -296,93 +365,105 @@ class EmbeddingService:
         Raises EmbeddingDimensionMismatch if the query dim doesn't match the
         index (never silently returns garbage).
         """
-        if not self._id_map:
-            return []
+        with self._lock:
+            if not self._id_map:
+                return []
 
-        self._validate_dim(query_embedding, "search")
+            self._validate_dim(query_embedding, "search")
 
-        if faiss is not None and self._index is not None and self._index.ntotal > 0:
-            vec = query_embedding.reshape(1, -1).astype(np.float32)
-            faiss.normalize_L2(vec)
-            k = min(k, self._index.ntotal)
-            scores, indices = self._index.search(vec, k)
-            results = []
-            for score, idx in zip(scores[0], indices[0]):
-                if idx < 0 or idx >= len(self._id_map):
-                    continue
-                results.append((self._id_map[idx], float(score)))
-            return results
+            if faiss is not None and self._index is not None and self._index.ntotal > 0:
+                vec = query_embedding.reshape(1, -1).astype(np.float32)
+                faiss.normalize_L2(vec)
+                k = min(k, self._index.ntotal)
+                scores, indices = self._index.search(vec, k)
+                results = []
+                for score, idx in zip(scores[0], indices[0]):
+                    if idx < 0 or idx >= len(self._id_map):
+                        continue
+                    results.append((self._id_map[idx], float(score)))
+                return results
 
-        # Fallback: Numpy Cosine Dot Product
-        q_norm = query_embedding / np.linalg.norm(query_embedding)
-        scores = [float(np.dot(q_norm, db_vec)) for db_vec in self._raw_embeddings]
-        ranked = sorted(zip(self._id_map, scores), key=lambda x: x[1], reverse=True)[:k]
-        return ranked
+            # Fallback: Numpy Cosine Dot Product
+            q_norm = query_embedding / np.linalg.norm(query_embedding)
+            scores = [float(np.dot(q_norm, db_vec)) for db_vec in self._raw_embeddings]
+            ranked = sorted(zip(self._id_map, scores), key=lambda x: x[1], reverse=True)[:k]
+            return ranked
 
     def save_index(self, path: str | Path) -> None:
-        """Persist the FAISS index, ID map and provider metadata to disk."""
-        if self._index is None and not self._raw_embeddings:
-            raise RuntimeError("No index to save — call build_index first")
+        """Persist the FAISS index, ID map, provider metadata, and companion CLIP index to disk."""
+        with self._lock:
+            if self._index is None and not self._raw_embeddings:
+                raise RuntimeError("No index to save — call build_index first")
 
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
 
-        if faiss is not None and self._index is not None:
-            faiss.write_index(self._index, str(path))
-        else:
-            np.save(str(path) + ".npy", np.vstack(self._raw_embeddings))
+            if faiss is not None and self._index is not None:
+                faiss.write_index(self._index, str(path))
+            else:
+                np.save(str(path) + ".npy", np.vstack(self._raw_embeddings))
 
-        map_path = path.with_suffix(".ids.npy")
-        np.save(str(map_path), np.array(self._id_map))
+            map_path = path.with_suffix(".ids.npy")
+            np.save(str(map_path), np.array(self._id_map))
 
-        meta_path = path.with_suffix(".meta.json")
-        meta_path.write_text(
-            json.dumps({"provider": self._provider, "dimension": self._dimension}),
-            encoding="utf-8",
-        )
-        logger.info(
-            "FAISS index saved to %s (vectors=%d, provider=%s)",
-            path, len(self._id_map), self._provider,
-        )
+            meta_path = path.with_suffix(".meta.json")
+            meta_path.write_text(
+                json.dumps({"provider": self._provider, "dimension": self._dimension}),
+                encoding="utf-8",
+            )
+            logger.info(
+                "FAISS index saved to %s (vectors=%d, provider=%s)",
+                path, len(self._id_map), self._provider,
+            )
+
+            if self._clip_fallback is not None and self._clip_fallback.index_size > 0:
+                self._clip_fallback.save_index(_clip_companion_path(path))
 
     def load_index(self, path: str | Path) -> bool:
-        """Load a persisted FAISS index (with provider metadata). Returns True if successful."""
-        path = Path(path)
-        map_path = path.with_suffix(".ids.npy")
+        """Load a persisted FAISS index (and companion CLIP fallback if present). Returns True if successful."""
+        with self._lock:
+            path = Path(path)
+            map_path = path.with_suffix(".ids.npy")
 
-        faiss_file_exists = path.exists() and path.suffix in (".index", ".faiss")
-        npy_file_exists = Path(str(path) + ".npy").exists()
-        if not map_path.exists() or not (faiss_file_exists or npy_file_exists):
-            logger.warning("FAISS index not found at %s", path)
-            return False
+            faiss_file_exists = path.exists() and path.suffix in (".index", ".faiss")
+            npy_file_exists = Path(str(path) + ".npy").exists()
+            if not map_path.exists() or not (faiss_file_exists or npy_file_exists):
+                logger.warning("FAISS index not found at %s", path)
+                return False
 
-        meta_path = path.with_suffix(".meta.json")
-        if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            self._provider = meta.get("provider")
-            self._dimension = int(meta.get("dimension", 0))
+            meta_path = path.with_suffix(".meta.json")
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                self._provider = meta.get("provider")
+                self._dimension = int(meta.get("dimension", 0))
 
-        if faiss is not None and faiss_file_exists:
-            self._index = faiss.read_index(str(path))
-            self._id_map = np.load(str(map_path), allow_pickle=True).tolist()
-            self._dimension = self._index.d
-            # Reconstruct raw vectors so numpy-fallback search and
-            # remove_from_index rebuilds work after a process restart.
-            self._raw_embeddings = [
-                self._index.reconstruct(i) for i in range(self._index.ntotal)
-            ]
-        else:
-            vectors = np.load(str(path) + ".npy")
-            self._id_map = np.load(str(map_path), allow_pickle=True).tolist()
-            self._dimension = vectors.shape[1]
-            self._raw_embeddings = list(vectors)
-            self._index = None
+            if faiss is not None and faiss_file_exists:
+                self._index = faiss.read_index(str(path))
+                self._id_map = np.load(str(map_path), allow_pickle=True).tolist()
+                self._dimension = self._index.d
+                # Reconstruct raw vectors so numpy-fallback search and
+                # remove_from_index rebuilds work after a process restart.
+                self._raw_embeddings = [
+                    self._index.reconstruct(i) for i in range(self._index.ntotal)
+                ]
+            else:
+                vectors = np.load(str(path) + ".npy")
+                self._id_map = np.load(str(map_path), allow_pickle=True).tolist()
+                self._dimension = vectors.shape[1]
+                self._raw_embeddings = list(vectors)
+                self._index = None
 
-        logger.info(
-            "FAISS index loaded: %d vectors (dim=%d, provider=%s)",
-            len(self._id_map), self._dimension, self._provider,
-        )
-        return True
+            logger.info(
+                "FAISS index loaded: %d vectors (dim=%d, provider=%s)",
+                len(self._id_map), self._dimension, self._provider,
+            )
+
+            if self._clip_fallback is not None:
+                companion = _clip_companion_path(path)
+                companion_ids = companion.with_suffix(".ids.npy")
+                if companion.exists() and companion_ids.exists():
+                    self._clip_fallback.load_index(companion)
+            return True
 
     @property
     def index_size(self) -> int:

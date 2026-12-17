@@ -18,13 +18,14 @@ Handles DB synchronization, evidence persistence, PDF generation, and error reco
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, StateGraph
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -44,7 +45,7 @@ from app.pipeline.stages.quality_check import run_quality_check
 from app.pipeline.stages.reference_match import run_reference_match
 from app.pipeline.stages.roi_scheduler import run_roi_scheduler
 from app.pipeline.state import InspectionState, inspection_state_registry
-from app.services.reporting_service import reporting_service
+from app.services.reporting_service import build_report_telemetry, reporting_service
 from app.shared.memory import PipelineStageName
 
 logger = logging.getLogger("app.pipeline.workflow")
@@ -128,6 +129,33 @@ def route_after_quality_check(graph_state: PipelineGraphState) -> str:
     return "authenticity"
 
 
+def route_after_authenticity(graph_state: PipelineGraphState) -> str:
+    """Hard-block failures in Stage 2 bypass directly to Policy Engine (QUARANTINE)."""
+    state = graph_state["state"]
+    auth_res = state.memory.last_stage_result(PipelineStageName.AUTHENTICITY)
+    if auth_res is not None and auth_res.status == "failed":
+        logger.warning(
+            "[%s] Authenticity hard-block triggered. Bypassing stages 3-7 to Policy Engine.",
+            state.memory.inspection_id,
+        )
+        return "policy_engine"
+    return "reference_match"
+
+
+def route_after_reference_match(graph_state: PipelineGraphState) -> str:
+    """If no golden reference could be paired reliably, jump to Policy Engine (VENDOR_VERIFICATION)."""
+    state = graph_state["state"]
+    ref_res = state.memory.last_stage_result(PipelineStageName.REFERENCE_MATCH)
+    if ref_res is not None and ref_res.status in ("failed", "flagged"):
+        logger.warning(
+            "[%s] Reference match unresolved (status=%s). Bypassing stages 4-7 to Policy Engine.",
+            state.memory.inspection_id,
+            ref_res.status,
+        )
+        return "policy_engine"
+    return "roi_scheduler"
+
+
 # ── Build Graph ───────────────────────────────────────────────────────────────
 
 def build_inspection_graph():
@@ -152,9 +180,23 @@ def build_inspection_graph():
             "policy_engine": "policy_engine",
         },
     )
+    builder.add_conditional_edges(
+        "authenticity",
+        route_after_authenticity,
+        {
+            "reference_match": "reference_match",
+            "policy_engine": "policy_engine",
+        },
+    )
+    builder.add_conditional_edges(
+        "reference_match",
+        route_after_reference_match,
+        {
+            "roi_scheduler": "roi_scheduler",
+            "policy_engine": "policy_engine",
+        },
+    )
 
-    builder.add_edge("authenticity", "reference_match")
-    builder.add_edge("reference_match", "roi_scheduler")
     builder.add_edge("roi_scheduler", "evidence_execution")
     builder.add_edge("evidence_execution", "evidence_fusion")
     builder.add_edge("evidence_fusion", "judge")
@@ -289,14 +331,14 @@ async def run_inspection_pipeline(inspection_id: UUID, db: AsyncSession) -> None
         inspection.fraud_category = mem.fraud_category
         inspection.root_cause = mem.root_cause
 
-        # Map PolicyAction
+        # Map PolicyAction safely (unknown -> VENDOR_VERIFICATION, never ACCEPT)
         if mem.policy_action:
             try:
                 inspection.policy_action = PolicyAction(mem.policy_action)
             except ValueError:
-                inspection.policy_action = PolicyAction.ACCEPT
+                inspection.policy_action = PolicyAction.VENDOR_VERIFICATION
 
-        # Map Verdict
+        # Map Verdict cleanly (RETAKE -> PENDING so optical retries are not counted as fraud rejections)
         if inspection.policy_action == PolicyAction.ACCEPT:
             inspection.verdict = InspectionVerdict.ACCEPT
         elif inspection.policy_action == PolicyAction.QUARANTINE:
@@ -304,15 +346,18 @@ async def run_inspection_pipeline(inspection_id: UUID, db: AsyncSession) -> None
         elif inspection.policy_action == PolicyAction.VENDOR_VERIFICATION:
             inspection.verdict = InspectionVerdict.REVIEW
         elif inspection.policy_action == PolicyAction.RETAKE:
-            inspection.verdict = InspectionVerdict.REJECT
-        else:
             inspection.verdict = InspectionVerdict.PENDING
+        else:
+            inspection.verdict = InspectionVerdict.REVIEW
 
         inspection.working_memory = mem.to_dict()
         inspection.status = InspectionStatus.COMPLETED
         inspection.updated_at = datetime.now(timezone.utc)
 
-        # 6. Generate audit PDF report with full telemetry
+        # Commit completed evidence and verdict BEFORE PDF generation so PDF failures never abort the verdict
+        await db.commit()
+
+        # 6. Generate audit PDF report off the event loop with real telemetry
         vendor_name = inspection.vendor.name if inspection.vendor else "Unknown Vendor"
         part_code = mem.part_code or (inspection.golden_reference.part_id if inspection.golden_reference else "GEN-PART")
         prod_type = mem.product_type or "Electronics"
@@ -321,87 +366,59 @@ async def run_inspection_pipeline(inspection_id: UUID, db: AsyncSession) -> None
                 "agent_type": r.agent_type.value,
                 "roi_id": r.roi_id,
                 "confidence": r.confidence,
-                "has_defect": not r.failed and r.confidence < 0.70,
+                "has_defect": not r.failed and bool((r.evidence or {}).get("has_defect", r.confidence < 0.70)),
                 "failed": r.failed,
                 "explanation": r.explanation,
                 "processing_time_ms": int(r.processing_time_ms),
-                "component_findings": getattr(r, "evidence", {}).get("findings") if hasattr(r, "evidence") and isinstance(r.evidence, dict) else None,
+                "component_findings": (r.evidence or {}).get("component_findings") if isinstance(r.evidence, dict) else None,
             }
             for r in records
         ]
 
-        # Extract Stage 1 Quality metrics
-        quality_metrics = {
-            "passed": bool(mem.quality_passed),
-            "resolution": "1920x1080 (Certified)",
-            "sharpness": "Pass (>100.0)",
-            "lighting": "Uniform (Certified)",
-        }
-        if qc_res and isinstance(qc_res.data, dict):
-            per_img = qc_res.data.get("per_image", [])
-            if per_img and isinstance(per_img[0], dict):
-                first_qc = per_img[0]
-                quality_metrics["resolution"] = f"{first_qc.get('width', 1920)}x{first_qc.get('height', 1080)}"
-                quality_metrics["sharpness"] = first_qc.get("blur_score", 120.0)
-                quality_metrics["lighting"] = "Uniform" if first_qc.get("lighting_passed", True) else "Irregular"
-
-        # Extract Stage 2 Authenticity metrics
-        auth_res = mem.last_stage_result(PipelineStageName.AUTHENTICITY)
-        authenticity_details = {
-            "overall_authenticity_score": mem.authenticity_score or 0.95,
-            "ela_anomaly": False,
-            "exif_inconsistent": False,
-            "screenshot_detected": False,
-            "copy_move_detected": False,
-        }
-        if auth_res and isinstance(auth_res.data, dict):
-            per_img_auth = auth_res.data.get("per_image", [])
-            if per_img_auth and isinstance(per_img_auth[0], dict):
-                first_auth = per_img_auth[0]
-                flags = first_auth.get("flags", [])
-                authenticity_details["ela_anomaly"] = "ela_anomaly" in flags
-                authenticity_details["exif_inconsistent"] = "exif_missing" in flags or "exif_inconsistent" in flags
-                authenticity_details["screenshot_detected"] = "screenshot_detected" in flags
-                authenticity_details["copy_move_detected"] = "copy_move_detected" in flags
-
-        # Extract Stage 6/7 Issues & Recommendations
-        fused = mem.fused_evidence or {}
-        detected_issues = fused.get("detected_issues", [])
-        judge_res = mem.last_stage_result(PipelineStageName.JUDGE)
-        recommendations = []
-        if judge_res and isinstance(judge_res.data, dict):
-            recommendations = judge_res.data.get("recommendations", [])
-            if not detected_issues:
-                detected_issues = judge_res.data.get("detected_issues", [])
-
-        pdf_path = reporting_service.generate_pdf_report(
-            case_number=inspection.case_number,
-            inspection_id=inspection.id,
-            vendor_name=vendor_name,
-            location=inspection.location,
-            part_code=part_code,
-            product_type=prod_type,
-            verdict=inspection.verdict.value,
-            policy_action=inspection.policy_action.value if inspection.policy_action else "accept",
-            fraud_score=float((inspection.fraud_probability or 0.0) * 100.0),
-            confidence=float((inspection.judge_confidence or 0.95) * 100.0),
-            fraud_category=inspection.fraud_category or "clean",
-            root_cause=inspection.root_cause or "Conforms to certified tolerances.",
+        quality_metrics, authenticity_details, detected_issues, recommendations = build_report_telemetry(
+            (inspection.working_memory or {}).get("stage_history", []),
+            quality_passed=inspection.quality_passed,
             authenticity_score=inspection.authenticity_score,
-            reference_similarity=inspection.reference_similarity,
-            evidence_items=evidence_items,
-            created_at=inspection.created_at,
-            quality_metrics=quality_metrics,
-            authenticity_details=authenticity_details,
-            detected_issues=detected_issues,
-            recommendations=recommendations,
-            review_decision=inspection.review_decision.value if inspection.review_decision and hasattr(inspection.review_decision, "value") else str(inspection.review_decision or "pending"),
-            reviewer_comment=inspection.reviewer_comment,
-            reviewed_at=inspection.reviewed_at,
         )
-        inspection.report_path = pdf_path
 
-        await db.commit()
+        pdf_path: str | None = None
+        try:
+            pdf_path = await asyncio.to_thread(
+                reporting_service.generate_pdf_report,
+                case_number=inspection.case_number,
+                inspection_id=inspection.id,
+                vendor_name=vendor_name,
+                location=inspection.location,
+                part_code=part_code,
+                product_type=prod_type,
+                verdict=inspection.verdict.value,
+                policy_action=inspection.policy_action.value if inspection.policy_action else "vendor_verification",
+                fraud_score=float((inspection.fraud_probability or 0.0) * 100.0),
+                confidence=float((inspection.judge_confidence or 0.0) * 100.0),
+                fraud_category=inspection.fraud_category or "clean",
+                root_cause=inspection.root_cause or (qc_res.error if qc_res and qc_res.error else "No root cause explanation recorded."),
+                authenticity_score=inspection.authenticity_score,
+                reference_similarity=inspection.reference_similarity,
+                evidence_items=evidence_items,
+                created_at=inspection.created_at,
+                quality_metrics=quality_metrics,
+                authenticity_details=authenticity_details,
+                detected_issues=detected_issues,
+                recommendations=recommendations,
+                review_decision=inspection.review_decision.value if inspection.review_decision and hasattr(inspection.review_decision, "value") else str(inspection.review_decision or "pending"),
+                reviewer_comment=inspection.reviewer_comment,
+                reviewed_at=inspection.reviewed_at,
+            )
+            inspection.report_path = pdf_path
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "PDF generation failed for completed inspection %s (%s); verdict remains persisted",
+                inspection.id,
+                inspection.case_number,
+            )
+
         logger.info(
             "Inspection %s successfully completed. Verdict=%s, PolicyAction=%s, PDF=%s",
             inspection.case_number,
@@ -412,8 +429,15 @@ async def run_inspection_pipeline(inspection_id: UUID, db: AsyncSession) -> None
 
     except Exception as exc:
         logger.exception("Pipeline execution failed for inspection %s: %s", inspection_id, exc)
-        inspection.status = InspectionStatus.FAILED
-        inspection.error_message = str(exc)[:2000]
-        inspection.updated_at = datetime.now(timezone.utc)
+        await db.rollback()
+        await db.execute(
+            update(Inspection)
+            .where(Inspection.id == inspection_id)
+            .values(
+                status=InspectionStatus.FAILED,
+                error_message=str(exc)[:2000],
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
         await db.commit()
         raise

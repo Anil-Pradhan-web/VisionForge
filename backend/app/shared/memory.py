@@ -91,6 +91,8 @@ class WorkingMemory:
     judge_confidence: float | None = None
     fraud_category: str | None = None
     root_cause: str | None = None
+    degraded_offline: bool = False
+    offline_reasons: list[str] = field(default_factory=list)
 
     policy_action: str | None = None
 
@@ -150,6 +152,8 @@ class WorkingMemory:
             "judge_confidence": self.judge_confidence,
             "fraud_category": self.fraud_category,
             "root_cause": self.root_cause,
+            "degraded_offline": self.degraded_offline,
+            "offline_reasons": list(self.offline_reasons),
             "policy_action": self.policy_action,
             "stage_history": [
                 {

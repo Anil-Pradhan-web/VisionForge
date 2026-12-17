@@ -31,6 +31,9 @@ export const Modal = ({
 
       {/* Modal Box */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title || 'Dialog'}
         className={`relative w-full ${maxWidth} rounded-2xl bg-hud-surface border border-hud-border shadow-2xl shadow-cyan-950/50 p-4 sm:p-6 z-10 transform transition-all animate-in fade-in zoom-in-95 duration-200`}
       >
         <div className="flex items-start justify-between pb-4 border-b border-hud-border/70">
@@ -39,6 +42,8 @@ export const Modal = ({
             {subtitle && <p className="text-xs text-slate-400 mt-0.5">{subtitle}</p>}
           </div>
           <button
+            type="button"
+            aria-label="Close dialog"
             onClick={onClose}
             className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           >

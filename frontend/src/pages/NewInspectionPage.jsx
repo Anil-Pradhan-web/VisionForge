@@ -17,12 +17,15 @@ import { Button } from '../components/common/Button';
 import { Modal } from '../components/common/Modal';
 import { CameraModal } from '../components/inspection/CameraModal';
 import { DesktopGuardModal } from '../components/inspection/DesktopGuardModal';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 
 export const NewInspectionPage = () => {
   const navigate = useNavigate();
+  const { isAdmin } = useAuth();
   const toast = useToast();
   const fileInputRef = useRef(null);
+  const previewsRef = useRef([]);
 
   // Form fields
   const [productType, setProductType] = useState('motherboard');
@@ -89,6 +92,9 @@ export const NewInspectionPage = () => {
   useEffect(() => {
     fetchVendors();
     fetchProducts();
+    return () => {
+      previewsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    };
   }, []);
 
   const handleFilesAdded = (incomingFiles) => {
@@ -101,11 +107,13 @@ export const NewInspectionPage = () => {
       return;
     }
 
+    previewsRef.current.forEach((url) => URL.revokeObjectURL(url));
     const newFiles = [...files, ...valid].slice(0, 6);
     setFiles(newFiles);
 
     // Generate previews
     const newPreviews = newFiles.map((f) => URL.createObjectURL(f));
+    previewsRef.current = newPreviews;
     setPreviews(newPreviews);
   };
 
@@ -116,6 +124,7 @@ export const NewInspectionPage = () => {
     // Revoke removed object URL
     URL.revokeObjectURL(previews[index]);
     const updatedPreviews = previews.filter((_, i) => i !== index);
+    previewsRef.current = updatedPreviews;
     setPreviews(updatedPreviews);
   };
 
@@ -259,14 +268,16 @@ export const NewInspectionPage = () => {
                 <Building2 className="w-4 h-4 text-emerald-400" />
                 <span>Supplier / Vendor</span>
               </label>
-              <button
-                type="button"
-                onClick={() => setAddVendorModalOpen(true)}
-                className="text-[11px] font-mono text-cyan-400 hover:text-cyan-300 flex items-center gap-0.5"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Add</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAddVendorModalOpen(true)}
+                  className="text-[11px] font-mono text-cyan-400 hover:text-cyan-300 flex items-center gap-0.5"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Add</span>
+                </button>
+              )}
             </div>
             <select
               value={vendorId}

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     ENVIRONMENT: str = "development"
     DEBUG: bool = True
+    SEED_DEMO_DATA: bool = True
 
     # ---------- Database ----------
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/visionforge"
@@ -56,7 +57,7 @@ class Settings(BaseSettings):
     LLM_INITIAL_BACKOFF_SECONDS: float = 1.0
     LLM_MAX_BACKOFF_SECONDS: float = 8.0
 
-    # ---------- File Storage ----------
+    # ---------- File Storage & Upload Limits ----------
     UPLOAD_DIR: str = str(BASE_DIR / "data" / "inspection_uploads")
     GOLDEN_IMAGE_DIR: str = str(BASE_DIR / "data" / "golden_images")
     GOLDEN_DIR: str = str(BASE_DIR / "data" / "golden_images")
@@ -64,6 +65,8 @@ class Settings(BaseSettings):
     ROI_TEMPLATE_DIR: str = str(BASE_DIR / "data" / "roi_templates")
     YOLO_WEIGHTS_DIR: str = str(BASE_DIR / "data" / "yolo_weights")
     REPORTS_DIR: str = str(BASE_DIR / "data" / "reports")
+    MAX_UPLOAD_SIZE_BYTES: int = 30 * 1024 * 1024  # 30 MB per uploaded 4K image
+    MAX_IMAGE_PIXELS: int = 40_000_000             # 40 MP ceiling against decompression bombs
 
     # ---------- Embedding / CLIP ----------
     CLIP_MODEL: str = "openai/clip-vit-base-patch32"
@@ -89,6 +92,29 @@ class Settings(BaseSettings):
     COPY_MOVE_MIN_DUPLICATE_RATIO: float = 0.03
     SCREENSHOT_UNIFORMITY_THRESHOLD: float = 0.92
     DUPLICATE_HASH_MAX_DISTANCE: int = 4  # hamming distance <= this => duplicate image
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.strip().lower() == "production"
+
+    def should_seed_demo_data(self) -> bool:
+        return not self.is_production and self.SEED_DEMO_DATA
+
+    def validate_security_settings(self) -> None:
+        """Fail fast if production boots with placeholder or short JWT signing keys."""
+        if not self.is_production:
+            return
+        weak_defaults = {
+            "",
+            "change-me-in-production",
+            "generate-a-random-secret-key-here",
+        }
+        secret = self.JWT_SECRET_KEY.strip()
+        if secret in weak_defaults or len(secret) < 32:
+            raise RuntimeError(
+                "Insecure JWT_SECRET_KEY for ENVIRONMENT=production; "
+                "set a random secret >= 32 characters."
+            )
 
 
 @lru_cache

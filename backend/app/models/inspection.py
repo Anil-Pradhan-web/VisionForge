@@ -81,7 +81,11 @@ class Inspection(Base):
 
     # Pipeline lifecycle status (separate from business verdict)
     status: Mapped[InspectionStatus] = mapped_column(
-        Enum(InspectionStatus, name="inspection_status"),
+        Enum(
+            InspectionStatus,
+            name="inspection_status",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
         default=InspectionStatus.PENDING,
         nullable=False,
         index=True,
@@ -103,7 +107,11 @@ class Inspection(Base):
     fraud_category: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     root_cause: Mapped[str | None] = mapped_column(String(4000), nullable=True)
     verdict: Mapped[InspectionVerdict] = mapped_column(
-        Enum(InspectionVerdict, name="inspection_verdict"),
+        Enum(
+            InspectionVerdict,
+            name="inspection_verdict",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
         default=InspectionVerdict.PENDING,
         nullable=False,
         index=True,
@@ -111,13 +119,23 @@ class Inspection(Base):
 
     # Stage 8 policy output
     policy_action: Mapped[PolicyAction | None] = mapped_column(
-        Enum(PolicyAction, name="policy_action"), nullable=True, index=True
+        Enum(
+            PolicyAction,
+            name="policy_action",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
+        nullable=True,
+        index=True,
     )
     report_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     # Human review
     review_decision: Mapped[ReviewDecision] = mapped_column(
-        Enum(ReviewDecision, name="review_decision"),
+        Enum(
+            ReviewDecision,
+            name="review_decision",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
         default=ReviewDecision.PENDING,
         nullable=False,
     )

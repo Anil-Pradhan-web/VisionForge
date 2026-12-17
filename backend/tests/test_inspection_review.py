@@ -43,7 +43,10 @@ def operator_user():
     )
 
 
-def make_completed_inspection(verdict=InspectionVerdict.REVIEW) -> Inspection:
+def make_completed_inspection(
+    verdict=InspectionVerdict.REVIEW,
+    created_by: uuid.UUID | None = None,
+) -> Inspection:
     now = datetime.now(timezone.utc)
     return Inspection(
         id=uuid.uuid4(),
@@ -57,7 +60,7 @@ def make_completed_inspection(verdict=InspectionVerdict.REVIEW) -> Inspection:
         review_decision=ReviewDecision.PENDING,
         quality_passed=True,
         authenticity_flagged=False,
-        created_by=uuid.uuid4(),
+        created_by=created_by or uuid.uuid4(),
         created_at=now,
         updated_at=now,
     )
@@ -89,7 +92,7 @@ async def post_review(inspection, operator_user, payload):
 @pytest.mark.asyncio
 async def test_review_approve_uses_console_field_names(operator_user):
     """The console sends review_status/reviewer_notes, not the canonical names."""
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     resp = await post_review(
         inspection, operator_user, {"review_status": "APPROVED", "reviewer_notes": "Matches golden"}
     )
@@ -106,7 +109,9 @@ async def test_review_approve_uses_console_field_names(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_override_applies_new_verdict(operator_user):
-    inspection = make_completed_inspection(verdict=InspectionVerdict.ACCEPT)
+    inspection = make_completed_inspection(
+        verdict=InspectionVerdict.ACCEPT, created_by=operator_user.id
+    )
     resp = await post_review(
         inspection,
         operator_user,
@@ -126,7 +131,7 @@ async def test_review_override_applies_new_verdict(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_accepts_canonical_field_names(operator_user):
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     resp = await post_review(
         inspection, operator_user, {"review_decision": "approved", "reviewer_comment": "ok"}
     )
@@ -137,7 +142,7 @@ async def test_review_accepts_canonical_field_names(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_override_requires_comment(operator_user):
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     resp = await post_review(
         inspection,
         operator_user,
@@ -150,7 +155,7 @@ async def test_review_override_requires_comment(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_override_requires_verdict(operator_user):
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     resp = await post_review(
         inspection, operator_user, {"review_status": "OVERRIDDEN", "reviewer_notes": "changed my mind"}
     )
@@ -161,7 +166,7 @@ async def test_review_override_requires_verdict(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_rejects_unknown_decision(operator_user):
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     resp = await post_review(inspection, operator_user, {"review_status": "sideways"})
 
     assert resp.status_code == 400
@@ -170,7 +175,7 @@ async def test_review_rejects_unknown_decision(operator_user):
 
 @pytest.mark.asyncio
 async def test_review_requires_completed_inspection(operator_user):
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     inspection.status = InspectionStatus.PROCESSING
     resp = await post_review(inspection, operator_user, {"review_status": "APPROVED"})
 
@@ -198,7 +203,7 @@ async def test_review_unknown_inspection_is_404(operator_user):
 @pytest.mark.asyncio
 async def test_approve_route_accepts_body(operator_user):
     """/approve previously read payload.comment, which does not exist -> 500."""
-    inspection = make_completed_inspection()
+    inspection = make_completed_inspection(created_by=operator_user.id)
     mock_db = make_db(inspection)
     app.dependency_overrides[get_current_user] = lambda: operator_user
     app.dependency_overrides[get_db] = lambda: mock_db

@@ -11,24 +11,28 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import os
+import shutil
 from pathlib import Path
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import assert_inspection_access, get_current_user, require_roles
 from app.models.evidence import Evidence
 from app.models.inspection import Inspection, InspectionStatus
 from app.models.product import GoldenReference
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.models.vendor import Vendor
+from app.utils.file_utils import UploadValidationError, resolve_contained_path, sanitize_slug
 from app.schemas.report import (
     AgentEvidenceItem,
     BoundingBox,
@@ -37,7 +41,7 @@ from app.schemas.report import (
     ReportResponse,
     VerdictEnum,
 )
-from app.services.reporting_service import reporting_service
+from app.services.reporting_service import build_report_telemetry, reporting_service
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -78,19 +82,19 @@ def _map_inspection_to_report_response(
             )
         )
 
-    # Convert verdict and policy action
+    # Convert verdict and policy action without defaulting unknown values to ACCEPT
     v_val = inspection.verdict.value if hasattr(inspection.verdict, "value") else str(inspection.verdict)
     if v_val not in [e.value for e in VerdictEnum]:
-        v_val = VerdictEnum.ACCEPT.value
+        v_val = VerdictEnum.REVIEW.value
     verdict_enum = VerdictEnum(v_val)
 
     p_val = (
         inspection.policy_action.value
         if inspection.policy_action and hasattr(inspection.policy_action, "value")
-        else (inspection.policy_action or "accept")
+        else (inspection.policy_action or PolicyActionEnum.VENDOR_VERIFICATION.value)
     )
     if p_val not in [e.value for e in PolicyActionEnum]:
-        p_val = PolicyActionEnum.ACCEPT.value
+        p_val = PolicyActionEnum.VENDOR_VERIFICATION.value
     policy_enum = PolicyActionEnum(p_val)
 
     golden = inspection.golden_reference
@@ -154,10 +158,10 @@ def _map_inspection_to_report_response(
         product_type=product_type,
         golden_image_path=golden_img,
         inspection_image_paths=inspection.image_paths or [],
-        authenticity_score=float(inspection.authenticity_score or 1.0),
+        authenticity_score=float(inspection.authenticity_score) if inspection.authenticity_score is not None else 0.0,
         authenticity_flagged=bool(inspection.authenticity_flagged),
         fraud_score=float((inspection.fraud_probability or 0.0) * 100.0),
-        confidence_score=float((inspection.judge_confidence or 0.95) * 100.0),
+        confidence_score=float((inspection.judge_confidence or 0.0) * 100.0),
         fraud_category=inspection.fraud_category,
         verdict=verdict_enum,
         root_cause_explanation=inspection.root_cause or "No root cause explanation provided.",
@@ -191,6 +195,22 @@ async def list_reports(
     if page < 1 or page_size < 1 or page_size > 100:
         raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "Invalid pagination parameters")
 
+    filters = []
+    if current_user.role != UserRole.ADMIN:
+        filters.append(Inspection.created_by == current_user.id)
+    if vendor_id:
+        filters.append(Inspection.vendor_id == vendor_id)
+    if verdict:
+        filters.append(Inspection.verdict == verdict)
+    if policy_action:
+        filters.append(Inspection.policy_action == policy_action)
+
+    count_query = select(func.count(Inspection.id))
+    if filters:
+        count_query = count_query.where(*filters)
+    total_result = await db.execute(count_query)
+    total = int(total_result.scalar_one() or 0)
+
     query = (
         select(Inspection)
         .options(
@@ -199,21 +219,14 @@ async def list_reports(
             selectinload(Inspection.evidence_records),
         )
         .order_by(Inspection.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
-
-    if vendor_id:
-        query = query.where(Inspection.vendor_id == vendor_id)
-    if verdict:
-        query = query.where(Inspection.verdict == verdict)
-    if policy_action:
-        query = query.where(Inspection.policy_action == policy_action)
+    if filters:
+        query = query.where(*filters)
 
     result = await db.execute(query)
-    all_inspections = result.scalars().all()
-    total = len(all_inspections)
-
-    start = (page - 1) * page_size
-    paged_inspections = all_inspections[start : start + page_size]
+    paged_inspections = result.scalars().all()
 
     items: list[ReportResponse] = []
     for insp in paged_inspections:
@@ -260,6 +273,7 @@ async def get_report(
 
     if inspection is None:
         raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection report not found")
+    assert_inspection_access(inspection, current_user)
 
     v_name = inspection.vendor.name if inspection.vendor else "Unknown Vendor"
     part_code = (
@@ -296,9 +310,19 @@ async def download_report_pdf(
 
     if inspection is None:
         raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection not found")
+    assert_inspection_access(inspection, current_user)
 
     pdf_path = inspection.report_path
-    if not pdf_path or not os.path.exists(pdf_path):
+    safe_pdf: Path | None = None
+    if pdf_path:
+        try:
+            candidate_pdf = resolve_contained_path(reporting_service.reports_dir, pdf_path)
+            if candidate_pdf.is_file():
+                safe_pdf = candidate_pdf
+        except UploadValidationError as exc:
+            raise HTTPException(http_status.HTTP_400_BAD_REQUEST, exc.detail) from exc
+
+    if safe_pdf is None:
         # Generate on the fly with comprehensive telemetry from working_memory
         v_name = inspection.vendor.name if inspection.vendor else "Unknown Vendor"
         part_code = (
@@ -327,48 +351,20 @@ async def download_report_pdf(
             for ev in (inspection.evidence_records or [])
         ]
 
-        # Extract telemetry from working_memory
+        # Extract telemetry from working_memory via shared helper
         mem = inspection.working_memory or {}
-        stage_history = mem.get("stage_history", [])
+        stage_history = mem.get("stage_history", []) if isinstance(mem, dict) else []
+        quality_metrics, authenticity_details, detected_issues, recommendations = build_report_telemetry(
+            stage_history,
+            quality_passed=inspection.quality_passed,
+            authenticity_score=inspection.authenticity_score,
+        )
+        if not detected_issues and isinstance(mem, dict):
+            fused = mem.get("fused_evidence", {}) or {}
+            detected_issues = fused.get("detected_issues", []) or []
 
-        # Stage 1 Quality metrics
-        quality_stage = next((s for s in stage_history if s.get("stage") in ("quality_check", "Stage 1")), None)
-        quality_data = quality_stage.get("data", {}) if quality_stage else {}
-        per_img = quality_data.get("per_image", [])
-        first_qc = per_img[0] if per_img and isinstance(per_img, list) else {}
-
-        quality_metrics = {
-            "passed": inspection.quality_passed,
-            "resolution": f"{first_qc.get('width', 1920)}x{first_qc.get('height', 1080)}" if first_qc else "1920x1080 (Certified)",
-            "sharpness": first_qc.get("blur_score", 120.0) if first_qc else "PASS (>100.0)",
-            "lighting": "Uniform (Certified)" if first_qc.get("lighting_passed", True) else "Irregular",
-        }
-
-        # Stage 2 Authenticity metrics
-        auth_stage = next((s for s in stage_history if s.get("stage") in ("authenticity", "Stage 2")), None)
-        auth_data = auth_stage.get("data", {}) if auth_stage else {}
-        per_img_auth = auth_data.get("per_image", [])
-        first_auth = per_img_auth[0] if per_img_auth and isinstance(per_img_auth, list) else {}
-        flags = first_auth.get("flags", [])
-
-        authenticity_details = {
-            "overall_authenticity_score": inspection.authenticity_score or 0.95,
-            "ela_anomaly": "ela_anomaly" in flags,
-            "exif_inconsistent": "exif_missing" in flags or "exif_inconsistent" in flags,
-            "screenshot_detected": "screenshot_detected" in flags,
-            "copy_move_detected": "copy_move_detected" in flags,
-        }
-
-        # Stage 6 & 7 Findings & Recommendations
-        fused = mem.get("fused_evidence", {})
-        detected_issues = fused.get("detected_issues", [])
-        judge_stage = next((s for s in stage_history if s.get("stage") in ("judge", "Stage 7")), None)
-        judge_data = judge_stage.get("data", {}) if judge_stage else {}
-        recommendations = judge_data.get("recommendations", [])
-        if not detected_issues:
-            detected_issues = judge_data.get("detected_issues", [])
-
-        pdf_path = reporting_service.generate_pdf_report(
+        pdf_path = await asyncio.to_thread(
+            reporting_service.generate_pdf_report,
             case_number=inspection.case_number,
             inspection_id=inspection.id,
             vendor_name=v_name,
@@ -376,11 +372,11 @@ async def download_report_pdf(
             part_code=part_code,
             product_type=prod_type,
             verdict=inspection.verdict.value if hasattr(inspection.verdict, "value") else str(inspection.verdict),
-            policy_action=inspection.policy_action.value if inspection.policy_action and hasattr(inspection.policy_action, "value") else str(inspection.policy_action or "accept"),
+            policy_action=inspection.policy_action.value if inspection.policy_action and hasattr(inspection.policy_action, "value") else str(inspection.policy_action or "vendor_verification"),
             fraud_score=float((inspection.fraud_probability or 0.0) * 100.0),
-            confidence=float((inspection.judge_confidence or 0.95) * 100.0),
+            confidence=float((inspection.judge_confidence or 0.0) * 100.0),
             fraud_category=inspection.fraud_category or "clean",
-            root_cause=inspection.root_cause or "Conforms to certified tolerances.",
+            root_cause=inspection.root_cause or "No root cause explanation recorded.",
             authenticity_score=inspection.authenticity_score,
             reference_similarity=inspection.reference_similarity,
             evidence_items=ev_items,
@@ -396,10 +392,16 @@ async def download_report_pdf(
         inspection.report_path = pdf_path
         await db.commit()
 
+    try:
+        safe_pdf = resolve_contained_path(reporting_service.reports_dir, pdf_path)
+        safe_case = sanitize_slug(inspection.case_number, "case_number")
+    except UploadValidationError as exc:
+        raise HTTPException(http_status.HTTP_400_BAD_REQUEST, exc.detail) from exc
+
     return FileResponse(
-        path=pdf_path,
+        path=str(safe_pdf),
         media_type="application/pdf",
-        filename=f"{inspection.case_number}.pdf",
+        filename=f"{safe_case}.pdf",
     )
 
 
@@ -407,9 +409,9 @@ async def download_report_pdf(
 async def delete_report(
     inspection_id: UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_roles(UserRole.ADMIN)),
 ) -> None:
-    """Delete an inspection report and its associated evidence."""
+    """Delete an inspection report, its associated evidence, and stored artifacts."""
     query = select(Inspection).where(Inspection.id == inspection_id)
     result = await db.execute(query)
     inspection = result.scalar_one_or_none()
@@ -417,5 +419,24 @@ async def delete_report(
     if inspection is None:
         raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Inspection report not found")
 
+    report_path = inspection.report_path
     await db.delete(inspection)
     await db.commit()
+
+    if report_path:
+        try:
+            safe_pdf = resolve_contained_path(reporting_service.reports_dir, report_path)
+            if safe_pdf.is_file():
+                safe_pdf.unlink()
+        except UploadValidationError:
+            pass
+
+    try:
+        safe_upload_dir = resolve_contained_path(
+            get_settings().UPLOAD_DIR,
+            Path(get_settings().UPLOAD_DIR) / str(inspection_id),
+        )
+        if safe_upload_dir.is_dir():
+            shutil.rmtree(safe_upload_dir, ignore_errors=True)
+    except UploadValidationError:
+        pass

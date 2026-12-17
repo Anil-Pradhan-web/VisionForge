@@ -10,6 +10,10 @@ import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from app.core.config import get_settings
+
+Image.MAX_IMAGE_PIXELS = get_settings().MAX_IMAGE_PIXELS
+
 ImageSource = Union[str, Path, bytes, Image.Image, np.ndarray]
 ImageFormat = str  # "JPEG" | "PNG"
 
@@ -131,6 +135,8 @@ def load_pil_image(source: ImageSource) -> Image.Image:
             img.load()
             return img
         raise InvalidImageSourceError(f"Unsupported image source type: {type(source)}")
+    except Image.DecompressionBombError as exc:
+        raise InvalidImageSourceError(f"Image exceeds max pixel limit: {exc}") from exc
     except UnidentifiedImageError as exc:
         raise InvalidImageSourceError(f"Cannot identify image data: {exc}") from exc
     except (OSError, ValueError) as exc:

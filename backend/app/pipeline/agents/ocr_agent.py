@@ -15,6 +15,7 @@ import asyncio
 import difflib
 import logging
 import re
+import threading
 from typing import Any
 
 import cv2
@@ -27,6 +28,9 @@ from app.utils.image_utils import ImageSource, load_cv_image
 logger = logging.getLogger("app.pipeline.agents.ocr")
 
 DEFAULT_OCR_THRESHOLD = 0.85
+
+_EASYOCR_READER_CACHE: dict[tuple[str, ...], Any] = {}
+_EASYOCR_CACHE_LOCK = threading.Lock()
 
 
 def normalize_text(text: str) -> str:
@@ -82,24 +86,31 @@ class OCRAgent(BaseAgent):
         self.languages = languages or ["en"]
         self._easyocr_reader = reader
         self._engine_initialized = False
+        self._reader_lock = threading.Lock()
 
     def _init_engines_if_needed(self) -> None:
-        """Lazy initialization of EasyOCR engine."""
+        """Thread-safe lazy initialization and process cache for EasyOCR."""
         if self._engine_initialized:
             return
 
-        # Initialize EasyOCR if not injected
-        if self._easyocr_reader is None:
-            try:
-                import easyocr  # type: ignore
+        cache_key = tuple(self.languages)
+        with _EASYOCR_CACHE_LOCK:
+            if self._engine_initialized:
+                return
+            if self._easyocr_reader is None:
+                if cache_key in _EASYOCR_READER_CACHE:
+                    self._easyocr_reader = _EASYOCR_READER_CACHE[cache_key]
+                else:
+                    try:
+                        import easyocr  # type: ignore
 
-                self._easyocr_reader = easyocr.Reader(self.languages, gpu=False)
-                logger.info("EasyOCR engine initialized successfully")
-            except Exception as exc:
-                logger.debug("EasyOCR not available or failed to load: %s", exc)
-                self._easyocr_reader = None
-
-        self._engine_initialized = True
+                        self._easyocr_reader = easyocr.Reader(self.languages, gpu=False)
+                        _EASYOCR_READER_CACHE[cache_key] = self._easyocr_reader
+                        logger.info("EasyOCR engine initialized successfully")
+                    except Exception as exc:
+                        logger.debug("EasyOCR not available or failed to load: %s", exc)
+                        self._easyocr_reader = None
+            self._engine_initialized = True
 
     def _extract_with_easyocr(self, img: np.ndarray) -> tuple[str, float]:
         """Extract text and confidence using EasyOCR.
@@ -110,19 +121,20 @@ class OCRAgent(BaseAgent):
         if self._easyocr_reader is None:
             raise RuntimeError("EasyOCR not initialized")
 
-        # EasyOCR accepts RGB or BGR numpy array; enable auto-contrast for faint text
-        try:
-            results = self._easyocr_reader.readtext(img, adjust_contrast=0.7, contrast_ths=0.1, paragraph=False)
-        except TypeError:
-            # Fallback for readers/mocks that don't support contrast kwargs (e.g. test mocks)
-            results = self._easyocr_reader.readtext(img)
-
-        if not results:
-            # Retry raw if contrast enhancement suppresses text (e.g., already high-contrast)
+        with self._reader_lock:
+            # EasyOCR accepts RGB or BGR numpy array; enable auto-contrast for faint text
             try:
-                results = self._easyocr_reader.readtext(img, adjust_contrast=0.0, contrast_ths=0.3, paragraph=False)
+                results = self._easyocr_reader.readtext(img, adjust_contrast=0.7, contrast_ths=0.1, paragraph=False)
             except TypeError:
+                # Fallback for readers/mocks that don't support contrast kwargs (e.g. test mocks)
                 results = self._easyocr_reader.readtext(img)
+
+            if not results:
+                # Retry raw if contrast enhancement suppresses text (e.g., already high-contrast)
+                try:
+                    results = self._easyocr_reader.readtext(img, adjust_contrast=0.0, contrast_ths=0.3, paragraph=False)
+                except TypeError:
+                    results = self._easyocr_reader.readtext(img)
         if not results:
             return "", 0.0
 
@@ -197,10 +209,11 @@ class OCRAgent(BaseAgent):
         roi_id = str(roi_data.get("roi_id") or roi_data.get("id") or "ocr_roi")
         threshold = float(roi_data.get("threshold") or self.default_threshold)
 
-        # 1. Load images
+        # 1. Load & preprocess images off the event loop
         try:
-            golden_cv = load_cv_image(golden_roi)
-            inspection_cv = load_cv_image(inspection_roi)
+            golden_cv, inspection_cv = await asyncio.to_thread(
+                lambda: (load_cv_image(golden_roi), load_cv_image(inspection_roi))
+            )
         except Exception as exc:
             return AgentResult(
                 agent_type=self.agent_type,
@@ -244,8 +257,9 @@ class OCRAgent(BaseAgent):
             expected_text = str(roi_data.get("expected_text") or roi_data.get("expectedText") or "")
 
         # 3. Perform OCR Extraction
-        golden_cv_pre = self._preprocess_crop(golden_cv)
-        inspection_cv_pre = self._preprocess_crop(inspection_cv)
+        golden_cv_pre, inspection_cv_pre = await asyncio.to_thread(
+            lambda: (self._preprocess_crop(golden_cv), self._preprocess_crop(inspection_cv))
+        )
 
         # Extract inspection text in worker thread
         try:

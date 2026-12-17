@@ -18,8 +18,10 @@ class _MockLLMClient:
     def __init__(self, report: VLMAnomalyReport | None = None, fail: bool = False) -> None:
         self.report = report or VLMAnomalyReport()
         self.fail = fail
+        self.requests: list = []
 
     async def generate_json(self, request, response_model):
+        self.requests.append(request)
         if self.fail:
             raise RuntimeError("LLM API connection timeout")
 
@@ -209,5 +211,32 @@ def test_vlm_report_normalizes_dict_specific_differences():
     assert "[product label]" in report.specific_differences[0]
     assert "(severity: high)" in report.specific_differences[0]
     assert "[gold fingers]" in report.specific_differences[1]
+
+
+@pytest.mark.asyncio
+async def test_vlm_agent_forwards_inspection_id_and_httpx_silenced():
+    import logging
+    import app.main  # noqa: F401
+
+    mock_client = _MockLLMClient(
+        report=VLMAnomalyReport(
+            has_defect=False,
+            confidence=0.95,
+            defect_type="none",
+            severity="none",
+            description="No visual defects detected.",
+            visual_evidence="Components intact.",
+        )
+    )
+    agent = VLMAgent(client=mock_client)
+    img = Image.new("RGB", (64, 64), color="green")
+    await agent.run(
+        golden_roi=img,
+        inspection_roi=img,
+        roi_data={"roi_id": "ic_main", "inspection_id": "insp-1234"},
+    )
+    assert len(mock_client.requests) == 1
+    assert mock_client.requests[0].inspection_id == "insp-1234"
+    assert logging.getLogger("httpx").level == logging.WARNING
 
 

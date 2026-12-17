@@ -18,6 +18,8 @@ import logging
 import time
 from typing import Any
 
+import cv2
+import numpy as np
 from PIL import Image
 
 from app.pipeline.agents.base_agent import AgentResult, BaseAgent
@@ -36,8 +38,10 @@ from app.utils.image_utils import (
     NormalizedBoundingBox,
     crop_normalized_roi_pair,
     crop_roi_pair,
+    cv_to_pil,
     get_image_size,
     load_pil_image,
+    pil_to_cv,
 )
 
 logger = logging.getLogger("app.pipeline.evidence_execution")
@@ -153,6 +157,103 @@ def _crop_roi_pair_safe(
     return pair.golden, pair.inspection, [float(px), float(py), float(pw), float(ph)]
 
 
+def align_inspection_to_golden(
+    golden_img: Image.Image,
+    inspection_img: Image.Image,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """
+    Estimate a rigid/homography warp via ORB + RANSAC to compensate for shop-floor
+    translation, slight rotation, or distance offsets before ROI cropping.
+    Falls back cleanly to the original inspection image if insufficient features exist
+    or the computed warp is geometric nonsense.
+    """
+    try:
+        g_cv = pil_to_cv(golden_img)
+        i_cv = pil_to_cv(inspection_img)
+        gh, gw = g_cv.shape[:2]
+        ih, iw = i_cv.shape[:2]
+        if gh < 32 or gw < 32 or ih < 32 or iw < 32:
+            return inspection_img, {"aligned": False, "reason": "image_too_small"}
+
+        g_gray = cv2.cvtColor(g_cv, cv2.COLOR_BGR2GRAY) if g_cv.ndim == 3 else g_cv
+        i_gray = cv2.cvtColor(i_cv, cv2.COLOR_BGR2GRAY) if i_cv.ndim == 3 else i_cv
+
+        if float(np.std(g_gray)) < 2.0 or float(np.std(i_gray)) < 2.0:
+            return inspection_img, {"aligned": False, "reason": "low_texture"}
+
+        # Detect ORB features at capped working resolution (<= 1024px) to keep 4K fast
+        g_scale = min(1.0, 1024.0 / max(gw, gh))
+        i_scale = min(1.0, 1024.0 / max(iw, ih))
+        g_work = cv2.resize(g_gray, (max(16, int(round(gw * g_scale))), max(16, int(round(gh * g_scale))))) if g_scale < 1.0 else g_gray
+        i_work = cv2.resize(i_gray, (max(16, int(round(iw * i_scale))), max(16, int(round(ih * i_scale))))) if i_scale < 1.0 else i_gray
+
+        orb = cv2.ORB_create(nfeatures=1200)
+        kp1, des1 = orb.detectAndCompute(i_work, None)
+        kp2, des2 = orb.detectAndCompute(g_work, None)
+        if des1 is None or des2 is None or len(kp1) < 12 or len(kp2) < 12:
+            return inspection_img, {"aligned": False, "reason": "insufficient_keypoints"}
+
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        raw_matches = matcher.knnMatch(des1, des2, k=2)
+        good_matches = []
+        for pair in raw_matches:
+            if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                good_matches.append(pair[0])
+
+        if len(good_matches) < 12:
+            return inspection_img, {"aligned": False, "reason": "insufficient_good_matches"}
+
+        src_pts = np.float32([kp1[m.queryIdx].pt for m in good_matches]).reshape(-1, 1, 2)
+        dst_pts = np.float32([kp2[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2)
+        H_work, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
+        if H_work is None or mask is None:
+            return inspection_img, {"aligned": False, "reason": "homography_not_found"}
+
+        inliers = int(mask.sum())
+        if inliers < 10 or (inliers / len(good_matches)) < 0.25:
+            return inspection_img, {"aligned": False, "reason": "low_inlier_ratio", "inliers": inliers}
+
+        # Rescale homography from working resolution back to full golden canvas coordinates
+        s_src = np.diag([i_scale, i_scale, 1.0])
+        s_dst_inv = np.diag([1.0 / g_scale, 1.0 / g_scale, 1.0])
+        H_full = s_dst_inv @ H_work @ s_src
+
+        det = float(np.linalg.det(H_full[:2, :2]))
+        if not np.isfinite(det) or det < 0.35 or det > 2.8:
+            return inspection_img, {"aligned": False, "reason": "degenerate_determinant", "det": round(det, 3)}
+
+        # Validate warped corners remain plausible within canvas bounds
+        corners = np.float32([[0, 0], [iw, 0], [iw, ih], [0, ih]]).reshape(-1, 1, 2)
+        warped_corners = cv2.perspectiveTransform(corners, H_full).reshape(-1, 2)
+        if (
+            np.any(warped_corners[:, 0] < -0.5 * gw)
+            or np.any(warped_corners[:, 0] > 1.5 * gw)
+            or np.any(warped_corners[:, 1] < -0.5 * gh)
+            or np.any(warped_corners[:, 1] > 1.5 * gh)
+        ):
+            return inspection_img, {"aligned": False, "reason": "extreme_perspective_warp"}
+
+        # Skip unnecessary interpolation if already aligned within ~1.5 pixels when sizes match
+        if (gw, gh) == (iw, ih) and np.allclose(H_full, np.eye(3), atol=1.5):
+            return inspection_img, {"aligned": False, "reason": "already_aligned", "inliers": inliers}
+
+        warped_cv = cv2.warpPerspective(
+            i_cv,
+            H_full,
+            (gw, gh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        return cv_to_pil(warped_cv), {
+            "aligned": True,
+            "inliers": inliers,
+            "good_matches": len(good_matches),
+        }
+    except Exception as exc:
+        logger.debug("Homography alignment skipped (%s)", exc)
+        return inspection_img, {"aligned": False, "reason": f"error: {exc}"}
+
+
 def _resolve_agent_type(raw_val: Any) -> AgentType:
     if isinstance(raw_val, AgentType):
         return raw_val
@@ -252,11 +353,13 @@ async def _execute_single_roi(
             }
 
         # 3. Run Agent
+        insp_id = getattr(getattr(state, "memory", None), "inspection_id", None)
         agent_input_data = {
             **region_info,
             "roi_id": roi_id,
             "roi_type": roi_type,
             "bbox": final_bbox,
+            "inspection_id": str(insp_id) if insp_id is not None else None,
             "enable_offline_fallback": True,
         }
         result: AgentResult = await agent.run(
@@ -265,7 +368,14 @@ async def _execute_single_roi(
             roi_data=agent_input_data,
         )
 
-        # 4. Save to EvidenceStore via InspectionState
+        # 4. Track offline fallback if used & save to EvidenceStore via InspectionState
+        if isinstance(result.evidence, dict) and result.evidence.get("offline_cv_fallback"):
+            reasons = list(state.memory.offline_reasons)
+            reason_tag = f"vlm_offline_cv_fallback:{roi_id}"
+            if reason_tag not in reasons:
+                reasons.append(reason_tag)
+            await state.memory.update(degraded_offline=True, offline_reasons=reasons)
+
         ev = await state.append_evidence(
             agent_type=result.agent_type,
             roi_id=result.roi_id,
@@ -340,21 +450,27 @@ async def run_evidence_execution(
             )
         )
 
-    # 3. Load Golden and Inspection Images
+    # 3. Load Golden & Inspection Images off the event loop and run ORB homography alignment
     try:
-        if golden_image is not None:
-            pil_golden = load_pil_image(golden_image)
-        elif state.memory.golden_image_path:
-            pil_golden = load_pil_image(state.memory.golden_image_path)
-        else:
-            raise ValueError("No golden image path or instance found in inspection state")
+        def _load_and_align_sync() -> tuple[Image.Image, Image.Image, dict[str, Any]]:
+            if golden_image is not None:
+                loaded_golden = load_pil_image(golden_image)
+            elif state.memory.golden_image_path:
+                loaded_golden = load_pil_image(state.memory.golden_image_path)
+            else:
+                raise ValueError("No golden image path or instance found in inspection state")
 
-        if inspection_image is not None:
-            pil_inspection = load_pil_image(inspection_image)
-        elif state.memory.image_paths:
-            pil_inspection = load_pil_image(state.memory.image_paths[0])
-        else:
-            raise ValueError("No inspection image path or instance found in inspection state")
+            if inspection_image is not None:
+                loaded_inspection = load_pil_image(inspection_image)
+            elif state.memory.image_paths:
+                loaded_inspection = load_pil_image(state.memory.image_paths[0])
+            else:
+                raise ValueError("No inspection image path or instance found in inspection state")
+
+            aligned_inspection, align_meta = align_inspection_to_golden(loaded_golden, loaded_inspection)
+            return loaded_golden, aligned_inspection, align_meta
+
+        pil_golden, pil_inspection, alignment_meta = await asyncio.to_thread(_load_and_align_sync)
     except Exception as exc:
         logger.error("Failed loading Golden or Inspection image for Stage 5: %s", exc)
         return await state.record_stage(
@@ -378,6 +494,39 @@ async def run_evidence_execution(
 
     semaphore = get_global_inference_semaphore(max_concurrency)
 
+    async def _gather_isolated(
+        task_specs: list[tuple[str, AgentType, Any]],
+    ) -> list[dict[str, Any]]:
+        if not task_specs:
+            return []
+        raw_results = await asyncio.gather(*(spec[2] for spec in task_specs), return_exceptions=True)
+        isolated: list[dict[str, Any]] = []
+        for (r_id, a_type, _), item in zip(task_specs, raw_results):
+            if isinstance(item, Exception):
+                logger.error("Unhandled agent task exception on roi_id=%s (%s): %s", r_id, a_type.value, item)
+                ev = await state.append_evidence(
+                    agent_type=a_type,
+                    roi_id=r_id,
+                    confidence=0.0,
+                    evidence={"error": str(item), "stage": "execution_isolation"},
+                    explanation=f"Isolated agent execution failure: {item}",
+                    processing_time_ms=0.0,
+                    failed=True,
+                    failure_reason=str(item),
+                )
+                isolated.append(
+                    {
+                        "roi_id": r_id,
+                        "agent_type": a_type.value,
+                        "has_defect": False,
+                        "failed": True,
+                        "evidence_id": ev.evidence_id,
+                    }
+                )
+            else:
+                isolated.append(item)
+        return isolated
+
     # 5. Execute ROIs by Batch (or directly from regions if no batches)
     executed_results: list[dict[str, Any]] = []
 
@@ -385,48 +534,55 @@ async def run_evidence_execution(
         # Grouped execution ordered by Stage 4 scheduler priority
         for batch in roi_batches:
             batch_roi_ids = batch.get("roi_ids") or []
-            tasks = []
+            task_specs = []
             for roi_id in batch_roi_ids:
                 region_info = regions_by_id.get(roi_id)
                 if not region_info:
                     logger.warning("ROI id '%s' in batch not found in template regions", roi_id)
                     continue
-                tasks.append(
-                    _execute_single_roi(
-                        roi_id=roi_id,
-                        region_info=region_info,
-                        golden_img=pil_golden,
-                        inspection_img=pil_inspection,
-                        coordinate_system=coord_system,
-                        agent_registry=registry,
-                        state=state,
-                        semaphore=semaphore,
-                        ref_width=ref_width,
-                        ref_height=ref_height,
+                raw_agent = region_info.get("agent") or region_info.get("type") or "structural"
+                a_type = _resolve_agent_type(raw_agent)
+                task_specs.append(
+                    (
+                        roi_id,
+                        a_type,
+                        _execute_single_roi(
+                            roi_id=roi_id,
+                            region_info=region_info,
+                            golden_img=pil_golden,
+                            inspection_img=pil_inspection,
+                            coordinate_system=coord_system,
+                            agent_registry=registry,
+                            state=state,
+                            semaphore=semaphore,
+                            ref_width=ref_width,
+                            ref_height=ref_height,
+                        ),
                     )
                 )
-            if tasks:
-                batch_results = await asyncio.gather(*tasks, return_exceptions=False)
-                executed_results.extend(batch_results)
+            executed_results.extend(await _gather_isolated(task_specs))
     else:
         # Fallback to direct region execution
-        tasks = [
-            _execute_single_roi(
-                roi_id=str(r.get("id")),
-                region_info=r,
-                golden_img=pil_golden,
-                inspection_img=pil_inspection,
-                coordinate_system=coord_system,
-                agent_registry=registry,
-                state=state,
-                semaphore=semaphore,
-                ref_width=ref_width,
-                ref_height=ref_height,
+        task_specs = [
+            (
+                str(r.get("id")),
+                _resolve_agent_type(r.get("agent") or r.get("type") or "structural"),
+                _execute_single_roi(
+                    roi_id=str(r.get("id")),
+                    region_info=r,
+                    golden_img=pil_golden,
+                    inspection_img=pil_inspection,
+                    coordinate_system=coord_system,
+                    agent_registry=registry,
+                    state=state,
+                    semaphore=semaphore,
+                    ref_width=ref_width,
+                    ref_height=ref_height,
+                ),
             )
             for r in regions_list
         ]
-        if tasks:
-            executed_results = await asyncio.gather(*tasks, return_exceptions=False)
+        executed_results = await _gather_isolated(task_specs)
 
     # 6. VLM Validation Pass — run VLM on structural ROIs to validate YOLO findings
     vlm_agent = registry.get(AgentType.VLM)
@@ -440,7 +596,7 @@ async def run_evidence_execution(
         ]
         if structural_roi_ids:
             vlm_sem = get_vlm_semaphore(2)
-            vlm_tasks = []
+            vlm_task_specs = []
             for idx, roi_id in enumerate(structural_roi_ids):
                 region_info = regions_by_id.get(roi_id)
                 if not region_info:
@@ -455,23 +611,27 @@ async def run_evidence_execution(
                     "enable_offline_fallback": True,
                 }
 
-                vlm_tasks.append(
-                    _execute_single_roi(
-                        roi_id=roi_id,
-                        region_info=vlm_region,
-                        golden_img=pil_golden,
-                        inspection_img=pil_inspection,
-                        coordinate_system=coord_system,
-                        agent_registry=registry,
-                        state=state,
-                        semaphore=vlm_sem,
-                        ref_width=ref_width,
-                        ref_height=ref_height,
+                vlm_task_specs.append(
+                    (
+                        roi_id,
+                        AgentType.VLM,
+                        _execute_single_roi(
+                            roi_id=roi_id,
+                            region_info=vlm_region,
+                            golden_img=pil_golden,
+                            inspection_img=pil_inspection,
+                            coordinate_system=coord_system,
+                            agent_registry=registry,
+                            state=state,
+                            semaphore=vlm_sem,
+                            ref_width=ref_width,
+                            ref_height=ref_height,
+                        ),
                     )
                 )
 
-            if vlm_tasks:
-                vlm_results = await asyncio.gather(*vlm_tasks, return_exceptions=False)
+            if vlm_task_specs:
+                vlm_results = await _gather_isolated(vlm_task_specs)
                 executed_results.extend(vlm_results)
                 logger.info(
                     "VLM validation pass completed on %d targeted structural ROIs (throttled)",
@@ -487,6 +647,7 @@ async def run_evidence_execution(
         "defects_detected": defects_count,
         "agent_failures": failures_count,
         "execution_time_ms": total_time_ms,
+        "alignment": alignment_meta,
         "results": executed_results,
     }
 

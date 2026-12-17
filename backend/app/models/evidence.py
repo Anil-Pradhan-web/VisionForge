@@ -35,7 +35,13 @@ class Evidence(Base):
         UUID(as_uuid=True), ForeignKey("inspections.id", ondelete="CASCADE"), nullable=False, index=True
     )
     agent_type: Mapped[AgentType] = mapped_column(
-        Enum(AgentType, name="agent_type"), nullable=False, index=True
+        Enum(
+            AgentType,
+            name="agent_type",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
+        nullable=False,
+        index=True,
     )
     detector_name: Mapped[str] = mapped_column(String(100), nullable=False)
     confidence: Mapped[float] = mapped_column(Float, nullable=False)

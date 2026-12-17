@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,10 +72,7 @@ def decode_token(token: str) -> dict:
 
 # ── Current User Dependency ───────────────────────────────────────────────────
 
-async def get_current_user(
-    token: str = Depends(oauth2_scheme),
-    db: AsyncSession = Depends(get_db),
-):
+async def _authenticate_access_token(token: str, db: AsyncSession):
     from app.models.user import User
 
     payload = decode_token(token)
@@ -114,6 +111,45 @@ async def get_current_user(
             detail="Inactive user",
         )
     return user
+
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
+):
+    return await _authenticate_access_token(token, db)
+
+
+async def get_current_user_read_or_cookie(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Auth dependency for read-only browser SSE/image routes via Bearer header or HttpOnly cookie."""
+    auth_header = request.headers.get("Authorization", "")
+    token: str | None = None
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    if not token:
+        token = request.cookies.get("vf_access_token")
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+    return await _authenticate_access_token(token, db)
+
+
+def assert_inspection_access(inspection, current_user) -> None:
+    """Enforce row-level ownership: admins see all; operators see only their own inspections."""
+    from app.models.user import UserRole
+
+    if current_user.role == UserRole.ADMIN:
+        return
+    if getattr(inspection, "created_by", None) != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to access this inspection",
+        )
 
 
 # ── RBAC — Role-Based Access Control ─────────────────────────────────────────

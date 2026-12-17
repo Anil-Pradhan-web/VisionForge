@@ -19,11 +19,13 @@ import { Button } from '../components/common/Button';
 import { StatusChip } from '../components/common/StatusChip';
 import { SkeletonLoader } from '../components/common/SkeletonLoader';
 import { EmptyState } from '../components/common/EmptyState';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { getDisplayName } from './DashboardPage';
 
 export const ReportsPage = () => {
   const navigate = useNavigate();
+  const { isAdmin } = useAuth();
   const toast = useToast();
 
   const [reports, setReports] = useState([]);
@@ -288,18 +290,20 @@ export const ReportsPage = () => {
                           <Eye className="w-4 h-4" />
                         </button>
 
-                        <button
-                          onClick={(e) => handleDelete(e, report.id)}
-                          disabled={deletingId === report.id}
-                          className="p-1.5 rounded-lg bg-hud-card hover:bg-rose-950/60 text-slate-300 hover:text-rose-400 disabled:opacity-50 transition-colors"
-                          title="Delete Report"
-                        >
-                          {deletingId === report.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-rose-400" />
-                          ) : (
-                            <Trash2 className="w-4 h-4" />
-                          )}
-                        </button>
+                        {isAdmin && (
+                          <button
+                            onClick={(e) => handleDelete(e, report.id)}
+                            disabled={deletingId === report.id}
+                            className="p-1.5 rounded-lg bg-hud-card hover:bg-rose-950/60 text-slate-300 hover:text-rose-400 disabled:opacity-50 transition-colors"
+                            title="Delete Report"
+                          >
+                            {deletingId === report.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-rose-400" />
+                            ) : (
+                              <Trash2 className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

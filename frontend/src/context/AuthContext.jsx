@@ -6,7 +6,13 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(() => {
     const saved = localStorage.getItem('vf_user');
-    return saved ? JSON.parse(saved) : null;
+    if (!saved) return null;
+    try {
+      return JSON.parse(saved);
+    } catch {
+      localStorage.removeItem('vf_user');
+      return null;
+    }
   });
   const [token, setToken] = useState(() => localStorage.getItem('vf_access_token') || null);
   const [loading, setLoading] = useState(true);
@@ -18,6 +24,7 @@ export const AuthProvider = ({ children }) => {
     localStorage.removeItem('vf_user');
     setUser(null);
     setToken(null);
+    authAPI.logout().catch(() => {});
   }, []);
 
   // Listen for global logout event from Axios interceptor
@@ -70,8 +77,8 @@ export const AuthProvider = ({ children }) => {
     return me;
   };
 
-  const register = async (email, password, fullName, role = 'operator') => {
-    const userRes = await authAPI.register(email, password, fullName, role);
+  const register = async (email, password, fullName) => {
+    await authAPI.register(email, password, fullName);
     // Automatically log in after registration
     return await login(email, password);
   };

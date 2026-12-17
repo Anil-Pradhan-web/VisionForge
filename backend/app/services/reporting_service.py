@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID
+from xml.sax.saxutils import escape as _xml_escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -32,8 +33,85 @@ from reportlab.platypus import (
 )
 
 from app.core.config import settings
+from app.utils.file_utils import resolve_safe_subpath, sanitize_slug
 
 logger = logging.getLogger("app.services.reporting_service")
+
+
+def _esc(value: Any) -> str:
+    """Escape XML special characters so arbitrary OCR/judge text never breaks ReportLab Paragraph."""
+    if value is None:
+        return ""
+    return _xml_escape(str(value))
+
+
+def _esc_multiline(value: Any) -> str:
+    return "<br/>".join(_esc(line) for line in str(value or "").splitlines()) or ""
+
+
+def build_report_telemetry(
+    stage_history: list[dict[str, Any]] | None,
+    *,
+    quality_passed: bool | None,
+    authenticity_score: float | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[Any], list[Any]]:
+    """Extract Stage 1/2/6/7 telemetry consistently from stored stage_history dicts."""
+    history = stage_history or []
+
+    quality_stage = next((s for s in history if s.get("stage") in ("quality_check", "Stage 1")), None)
+    quality_data = quality_stage.get("data", {}) if isinstance(quality_stage, dict) else {}
+    per_img = quality_data.get("per_image", []) if isinstance(quality_data, dict) else []
+    first_qc = per_img[0] if isinstance(per_img, list) and per_img and isinstance(per_img[0], dict) else {}
+    qc_metrics = first_qc.get("metrics") if isinstance(first_qc.get("metrics"), dict) else first_qc
+
+    w = qc_metrics.get("width")
+    h = qc_metrics.get("height")
+    res_str = f"{w}x{h}" if w and h else None
+    blur_val = qc_metrics.get("blur_variance")
+    if blur_val is None:
+        blur_val = qc_metrics.get("blur_score")
+
+    brightness_val = qc_metrics.get("brightness")
+    if brightness_val is not None:
+        light_val: Any = brightness_val
+    elif "lighting_passed" in first_qc:
+        light_val = "Uniform" if first_qc.get("lighting_passed") else "Irregular"
+    else:
+        light_val = None
+
+    quality_metrics: dict[str, Any] = {
+        "passed": quality_passed,
+        "resolution": res_str,
+        "blur_variance": blur_val,
+        "brightness": light_val if isinstance(light_val, (int, float)) else None,
+        "lighting": light_val if isinstance(light_val, str) else None,
+    }
+
+    auth_stage = next((s for s in history if s.get("stage") in ("authenticity", "Stage 2")), None)
+    auth_data = auth_stage.get("data", {}) if isinstance(auth_stage, dict) else {}
+    per_img_auth = auth_data.get("per_image", []) if isinstance(auth_data, dict) else []
+    first_auth = per_img_auth[0] if isinstance(per_img_auth, list) and per_img_auth and isinstance(per_img_auth[0], dict) else {}
+    flags = first_auth.get("flags", []) if isinstance(first_auth.get("flags"), list) else []
+
+    authenticity_details: dict[str, Any] = {
+        "overall_authenticity_score": authenticity_score if authenticity_score is not None else auth_data.get("overall_authenticity_score"),
+        "ela_anomaly": "ela_anomaly" in flags,
+        "exif_inconsistent": "exif_missing" in flags or "exif_inconsistent" in flags,
+        "screenshot_detected": "screenshot_detected" in flags,
+        "copy_move_detected": "copy_move_detected" in flags,
+    }
+
+    fused_stage = next((s for s in history if s.get("stage") in ("evidence_fusion", "Stage 6")), None)
+    fused_data = fused_stage.get("data", {}) if isinstance(fused_stage, dict) else {}
+    judge_stage = next((s for s in history if s.get("stage") in ("judge", "Stage 7")), None)
+    judge_data = judge_stage.get("data", {}) if isinstance(judge_stage, dict) else {}
+
+    detected_issues = fused_data.get("detected_issues", []) if isinstance(fused_data, dict) else []
+    if not detected_issues and isinstance(judge_data, dict):
+        detected_issues = judge_data.get("detected_issues", []) or []
+    recommendations = judge_data.get("recommendations", []) if isinstance(judge_data, dict) else []
+
+    return quality_metrics, authenticity_details, list(detected_issues or []), list(recommendations or [])
 
 
 class ReportingService:
@@ -177,8 +255,8 @@ class ReportingService:
         Builds a multi-page or single-page PDF document and saves it to disk.
         Returns the saved file path string.
         """
-        filename = f"{case_number}.pdf"
-        output_path = self.reports_dir / filename
+        safe_case = sanitize_slug(case_number, "case_number")
+        output_path = resolve_safe_subpath(self.reports_dir, f"{safe_case}.pdf")
 
         doc = SimpleDocTemplate(
             str(output_path),
@@ -200,7 +278,7 @@ class ReportingService:
         timestamp_str = (created_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S UTC")
         story.append(
             Paragraph(
-                f"Inspection UUID: <b>{inspection_id}</b> &nbsp;•&nbsp; Timestamp: <b>{timestamp_str}</b>",
+                f"Inspection UUID: <b>{_esc(inspection_id)}</b> &nbsp;•&nbsp; Timestamp: <b>{_esc(timestamp_str)}</b>",
                 self.style_subtitle,
             )
         )
@@ -212,21 +290,21 @@ class ReportingService:
         meta_data = [
             [
                 Paragraph("<b>Case Number:</b>", self.style_body),
-                Paragraph(f"<b>{case_number}</b>", self.style_body_bold),
+                Paragraph(f"<b>{_esc(case_number)}</b>", self.style_body_bold),
                 Paragraph("<b>Vendor / Supplier:</b>", self.style_body),
-                Paragraph(vendor_name or "Verified Supplier", self.style_body),
+                Paragraph(_esc(vendor_name or "Unknown Vendor"), self.style_body),
             ],
             [
                 Paragraph("<b>Part Code:</b>", self.style_body),
-                Paragraph(part_code or "HARDWARE-TARGET", self.style_body),
+                Paragraph(_esc(part_code or "N/A"), self.style_body),
                 Paragraph("<b>Audit Location:</b>", self.style_body),
-                Paragraph(location or "Line 01", self.style_body),
+                Paragraph(_esc(location or "N/A"), self.style_body),
             ],
             [
                 Paragraph("<b>Product Type:</b>", self.style_body),
-                Paragraph(str(product_type).upper(), self.style_body),
+                Paragraph(_esc(str(product_type).upper()), self.style_body),
                 Paragraph("<b>Golden Ref Match:</b>", self.style_body),
-                Paragraph(sim_str, self.style_body),
+                Paragraph(_esc(sim_str), self.style_body),
             ],
         ]
         meta_table = Table(meta_data, colWidths=[110, 160, 110, 160])
@@ -282,11 +360,11 @@ class ReportingService:
         banner_content = [
             [
                 Paragraph(
-                    f"VERDICT: {verdict_upper} &nbsp;&nbsp;|&nbsp;&nbsp; POLICY ACTION: {action_upper}<br/>"
-                    f"<font size=8.5><b>{status_desc}</b></font><br/>"
+                    f"VERDICT: {_esc(verdict_upper)} &nbsp;&nbsp;|&nbsp;&nbsp; POLICY ACTION: {_esc(action_upper)}<br/>"
+                    f"<font size=8.5><b>{_esc(status_desc)}</b></font><br/>"
                     f"<font size=8 color='#475569'>Composite Fraud Risk: <b>{fraud_score:.1f}%</b> &nbsp;•&nbsp; "
                     f"AI Confidence: <b>{confidence:.1f}%</b> &nbsp;•&nbsp; "
-                    f"Classification Category: <b>{str(fraud_category).upper()}</b></font>",
+                    f"Classification Category: <b>{_esc(str(fraud_category).upper())}</b></font>",
                     verdict_style,
                 )
             ]
@@ -306,29 +384,46 @@ class ReportingService:
         # 4. Stage 1 & 2: Preflight Quality & Forensic Authenticity Matrix
         story.append(Paragraph("STAGE 01 & 02: PREFLIGHT QUALITY & IMAGE FORENSICS MATRIX", self.style_section_heading))
 
-        # Extract quality metrics
+        # Extract quality metrics without fabricating values
         qm = quality_metrics or {}
-        blur_val = qm.get("blur_variance") or qm.get("sharpness") or "PASS (>100.0)"
-        blur_str = f"{blur_val:.1f}" if isinstance(blur_val, (int, float)) else str(blur_val)
-        res_str = str(qm.get("resolution") or "1920x1080 (Certified)")
-        light_str = str(qm.get("lighting") or "Uniform (No Glare)")
-        qc_status = "PASSED" if qm.get("passed", True) else "FAILED"
+        blur_val = qm.get("blur_variance")
+        if blur_val is None:
+            blur_val = qm.get("sharpness")
+        blur_str = f"{blur_val:.1f}" if isinstance(blur_val, (int, float)) else (_esc(blur_val) if blur_val else "N/A")
+        res_str = _esc(qm.get("resolution") or "N/A")
+        bright_val = qm.get("brightness")
+        if isinstance(bright_val, (int, float)):
+            light_str = f"Mean {bright_val:.1f}"
+        else:
+            light_str = _esc(qm.get("lighting") or "N/A")
 
-        # Extract authenticity metrics
+        qc_passed_val = qm.get("passed")
+        if qc_passed_val is True:
+            qc_status = "PASSED"
+            qc_color = "#15803d"
+        elif qc_passed_val is False:
+            qc_status = "FAILED"
+            qc_color = "#b91c1c"
+        else:
+            qc_status = "N/A"
+            qc_color = "#475569"
+
+        # Extract authenticity metrics without fabricating scores
         auth_d = authenticity_details or {}
-        auth_score_val = authenticity_score if authenticity_score is not None else auth_d.get("overall_authenticity_score", 0.95)
-        auth_pct = f"{auth_score_val * 100:.1f}%" if isinstance(auth_score_val, (int, float)) else "95.0%"
-        ela_status = "ANOMALY FLAGGED" if auth_d.get("ela_anomaly") else "CLEAN (Uniform Diff)"
-        exif_status = "MODIFIED / MISSING" if auth_d.get("exif_inconsistent") else "AUTHENTIC (Camera EXIF Verified)"
-        screen_status = "SCREENSHOT DETECTED" if auth_d.get("screenshot_detected") else "CLEAN (Optical Capture)"
-        copy_status = "CLONE BLOCKS FOUND" if auth_d.get("copy_move_detected") else "CLEAN (No Splicing)"
+        auth_score_val = authenticity_score if authenticity_score is not None else auth_d.get("overall_authenticity_score")
+        auth_pct = f"{float(auth_score_val) * 100:.1f}%" if isinstance(auth_score_val, (int, float)) else "N/A"
+        has_auth_score = isinstance(auth_score_val, (int, float))
+        ela_status = "ANOMALY FLAGGED" if auth_d.get("ela_anomaly") else ("CLEAN (Uniform Diff)" if has_auth_score else "NOT EXECUTED")
+        exif_status = "MODIFIED / MISSING" if auth_d.get("exif_inconsistent") else ("EXIF VERIFIED" if has_auth_score else "NOT EXECUTED")
+        screen_status = "SCREENSHOT DETECTED" if auth_d.get("screenshot_detected") else ("CLEAN (Optical Capture)" if has_auth_score else "NOT EXECUTED")
+        copy_status = "CLONE BLOCKS FOUND" if auth_d.get("copy_move_detected") else ("CLEAN (No Splicing)" if has_auth_score else "NOT EXECUTED")
 
         matrix_rows = [
             [
                 Paragraph("<b>Image Quality Gate:</b>", self.style_body),
-                Paragraph(f"<font color='#15803d'><b>{qc_status}</b></font> ({res_str})", self.style_body),
+                Paragraph(f"<font color='{qc_color}'><b>{qc_status}</b></font> ({res_str})", self.style_body),
                 Paragraph("<b>Forensic Authenticity:</b>", self.style_body),
-                Paragraph(f"<b>{auth_pct}</b> (Confidence Index)", self.style_body),
+                Paragraph(f"<b>{_esc(auth_pct)}</b>", self.style_body),
             ],
             [
                 Paragraph("<b>Sharpness / Blur:</b>", self.style_body),
@@ -368,7 +463,7 @@ class ReportingService:
         # 5. Root Cause Analysis & Justification
         story.append(Paragraph("STAGE 07: AI JUDGE FORENSIC ROOT-CAUSE ANALYSIS", self.style_section_heading))
         root_cause_table = Table(
-            [[Paragraph(f"<b>Technical Root Cause & Findings:</b><br/>{root_cause}", self.style_callout)]],
+            [[Paragraph(f"<b>Technical Root Cause & Findings:</b><br/>{_esc_multiline(root_cause)}", self.style_callout)]],
             colWidths=[540],
         )
         root_cause_table.setStyle(
@@ -407,15 +502,15 @@ class ReportingService:
         sub_details_rows = []
         if issues_list:
             formatted_issues = "<br/>".join([
-                f"• {str(i.get('description', i) if isinstance(i, dict) else i)}"
-                for i in issues_list[:4]
+                f"• {_esc(i.get('description', i) if isinstance(i, dict) else i)}"
+                for i in issues_list[:6]
             ])
             sub_details_rows.append([
                 Paragraph("<b>Detected Anomaly Flags:</b>", self.style_body_bold),
                 Paragraph(formatted_issues, self.style_body),
             ])
 
-        formatted_recs = "<br/>".join([f"• {str(r)}" for r in recs_list[:4]])
+        formatted_recs = "<br/>".join([f"• {_esc(r)}" for r in recs_list[:6]])
         sub_details_rows.append([
             Paragraph("<b>Actionable Recommendations:</b>", self.style_body_bold),
             Paragraph(formatted_recs, self.style_body),
@@ -453,41 +548,20 @@ class ReportingService:
         items = evidence_items or []
         if not items:
             table_rows.append([
-                Paragraph("YOLO / Structural", self.style_table_cell),
-                Paragraph("Component Matrix", self.style_table_cell),
-                Paragraph("PASS", self.style_badge_pass),
-                Paragraph("98%", self.style_table_cell),
-                Paragraph("42ms", self.style_table_cell),
-                Paragraph("All discrete components verified and matched to golden schematic.", self.style_table_cell),
-            ])
-            table_rows.append([
-                Paragraph("EasyOCR", self.style_table_cell),
-                Paragraph("Serial & Batch", self.style_table_cell),
-                Paragraph("PASS", self.style_badge_pass),
-                Paragraph("99%", self.style_table_cell),
-                Paragraph("35ms", self.style_table_cell),
-                Paragraph("Serial markings, date codes, and vendor typography verified.", self.style_table_cell),
-            ])
-            table_rows.append([
-                Paragraph("OpenCV Label", self.style_table_cell),
-                Paragraph("QC Region", self.style_table_cell),
-                Paragraph("PASS", self.style_badge_pass),
-                Paragraph("97%", self.style_table_cell),
-                Paragraph("18ms", self.style_table_cell),
-                Paragraph("Label template cross-correlation score matches reference standard.", self.style_table_cell),
-            ])
-            table_rows.append([
-                Paragraph("Multimodal VLM", self.style_table_cell),
-                Paragraph("Surface Texture", self.style_table_cell),
-                Paragraph("PASS", self.style_badge_pass),
-                Paragraph("95%", self.style_table_cell),
-                Paragraph("420ms", self.style_table_cell),
-                Paragraph("Surface solder texture, pin alignment, and conformal coating clean.", self.style_table_cell),
+                Paragraph("—", self.style_table_cell),
+                Paragraph("—", self.style_table_cell),
+                Paragraph("NONE", self.style_badge_warn),
+                Paragraph("N/A", self.style_table_cell),
+                Paragraph("—", self.style_table_cell),
+                Paragraph(
+                    "No multi-agent evidence records recorded (pipeline halted prior to execution or pending).",
+                    self.style_table_cell,
+                ),
             ])
         else:
             for item in items:
-                agent = str(item.get("agent_type", item.get("agent_name", "agent"))).upper()
-                roi = str(item.get("roi_id", item.get("roi", "Board ROI")))
+                agent = _esc(str(item.get("agent_type", item.get("agent_name", "agent"))).upper())
+                roi = _esc(str(item.get("roi_id", item.get("roi", "Board ROI"))))
                 is_failed = bool(item.get("failed", False))
                 has_defect = bool(item.get("has_defect", False))
 
@@ -498,21 +572,21 @@ class ReportingService:
                 else:
                     status_p = Paragraph("PASS", self.style_badge_pass)
 
-                conf_val = float(item.get("confidence", 0.95))
+                raw_conf = item.get("confidence", 0.0)
+                conf_val = float(raw_conf) if raw_conf is not None else 0.0
                 conf_str = f"{conf_val * 100:.0f}%" if conf_val <= 1.0 else f"{conf_val:.0f}%"
-                latency_val = item.get("processing_time_ms", item.get("latency_ms", 35))
-                latency_str = f"{int(latency_val)}ms" if latency_val else "35ms"
+                latency_val = item.get("processing_time_ms", item.get("latency_ms", 0))
+                latency_str = f"{int(latency_val)}ms" if latency_val is not None else "0ms"
 
-                explanation = str(item.get("explanation", item.get("evidence_summary", "Verified clean")))
-                # If there are component findings or count details, append them
+                explanation_raw = str(item.get("explanation", item.get("evidence_summary", "No explanation recorded.")))
                 comp_findings = item.get("component_findings")
                 if isinstance(comp_findings, dict) and comp_findings:
                     counts_summary = ", ".join([f"{k}: {v}" for k, v in comp_findings.items()])
-                    explanation += f" [Counts: {counts_summary}]"
+                    explanation_raw += f" [Counts: {counts_summary}]"
                 elif isinstance(comp_findings, list) and comp_findings:
-                    mismatches = [f"{c.get('class_name')}:{c.get('status')}" for c in comp_findings if isinstance(c, dict) and c.get('status') != 'match']
+                    mismatches = [f"{c.get('class_name')}:{c.get('status')}" for c in comp_findings if isinstance(c, dict) and c.get("status") != "match"]
                     if mismatches:
-                        explanation += f" [Anomalies: {', '.join(mismatches[:3])}]"
+                        explanation_raw += f" [Anomalies: {', '.join(mismatches[:3])}]"
 
                 table_rows.append([
                     Paragraph(agent, self.style_table_cell_bold),
@@ -520,7 +594,7 @@ class ReportingService:
                     status_p,
                     Paragraph(conf_str, self.style_table_cell),
                     Paragraph(latency_str, self.style_table_cell),
-                    Paragraph(explanation, self.style_table_cell),
+                    Paragraph(_esc(explanation_raw), self.style_table_cell),
                 ])
 
         evidence_table = Table(table_rows, colWidths=[75, 80, 45, 40, 45, 255])
@@ -549,13 +623,13 @@ class ReportingService:
             rev_rows = [
                 [
                     Paragraph("<b>Human Review Decision:</b>", self.style_body),
-                    Paragraph(f"<b>{str(review_decision).upper()}</b>", self.style_body_bold),
+                    Paragraph(f"<b>{_esc(str(review_decision).upper())}</b>", self.style_body_bold),
                     Paragraph("<b>Review Date:</b>", self.style_body),
-                    Paragraph(rev_date_str, self.style_body),
+                    Paragraph(_esc(rev_date_str), self.style_body),
                 ],
                 [
                     Paragraph("<b>Auditor Comments:</b>", self.style_body),
-                    Paragraph(reviewer_comment or "Verified by QA Inspector.", self.style_body),
+                    Paragraph(_esc(reviewer_comment or "Verified by QA Inspector."), self.style_body),
                     Paragraph("<b>Audit Status:</b>", self.style_body),
                     Paragraph("LOCKED & ARCHIVED", self.style_body),
                 ],
@@ -587,7 +661,7 @@ class ReportingService:
                 Paragraph("<b>Operations Lead Review:</b>", self.style_body),
                 Paragraph("__________________________", self.style_body),
                 Paragraph("<b>Action Applied:</b>", self.style_body),
-                Paragraph(f"<b>[ {action_upper} ]</b>", self.style_body_bold),
+                Paragraph(f"<b>[ {_esc(action_upper)} ]</b>", self.style_body_bold),
             ],
         ]
         signoff_table = Table(signoff_data, colWidths=[130, 150, 110, 150])

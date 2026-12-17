@@ -225,8 +225,8 @@ class VLMAnomalyReport(BaseModel):
         return d
 
 
-def _image_to_data_payload(pil_img: Image.Image, max_dim: int = 384) -> ImageInput:
-    """Encode PIL image to base64 ImageInput for LLMClient, scaling large crops to conserve VLM input tokens."""
+def _image_to_data_payload(pil_img: Image.Image, max_dim: int = 768, quality: int = 85) -> ImageInput:
+    """Encode PIL image to base64 ImageInput while preserving micro-component and etched-text detail."""
     buffered = io.BytesIO()
     # Convert RGBA to RGB for JPEG encoding
     if pil_img.mode in ("RGBA", "P"):
@@ -234,7 +234,7 @@ def _image_to_data_payload(pil_img: Image.Image, max_dim: int = 384) -> ImageInp
     if max(pil_img.size) > max_dim:
         pil_img = pil_img.copy()
         pil_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-    pil_img.save(buffered, format="JPEG", quality=75)
+    pil_img.save(buffered, format="JPEG", quality=quality)
     raw_bytes = buffered.getvalue()
     b64_str = base64.b64encode(raw_bytes).decode("ascii")
     data_uri = f"data:image/jpeg;base64,{b64_str}"
@@ -391,6 +391,7 @@ class VLMAgent(BaseAgent):
             temperature=0.1,
             max_tokens=1024,
             response_format=ResponseFormat.JSON,
+            inspection_id=str(roi_data["inspection_id"]) if roi_data.get("inspection_id") else None,
             stage_name="evidence_execution",
             preferred_provider=pref_provider,
         )
@@ -522,13 +523,13 @@ class VLMAgent(BaseAgent):
                     if has_defect:
                         explanation = f"{roi_name}: Visual surface anomaly detected via offline comparison ({diff_pct:.1f}% variation from golden baseline)"
                     else:
-                        explanation = f"{roi_name}: No visible defect (verified via offline visual comparison; cloud vision fallback)"
+                        explanation = f"{roi_name}: No gross surface variation detected via offline CV comparison (cloud VLM unavailable)"
 
                     return AgentResult(
                         agent_type=self.agent_type,
                         detector_name=self.detector_name,
                         roi_id=roi_id,
-                        confidence=0.80,
+                        confidence=0.55,
                         has_defect=has_defect,
                         evidence={
                             "has_defect": has_defect,

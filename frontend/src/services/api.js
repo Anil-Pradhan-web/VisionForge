@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-const API_BASE_URL = '/api/v1';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
 
 // ── JWT Utilities ────────────────────────────────────────────────────────────
 const decodeJwtPayload = (token) => {
@@ -40,9 +40,11 @@ const scheduleTokenRefresh = () => {
     const refreshToken = localStorage.getItem('vf_refresh_token');
     if (!refreshToken) return;
     try {
-      const { data } = await axios.post(`${API_BASE_URL}/auth/refresh`, {
-        refresh_token: refreshToken,
-      });
+      const { data } = await axios.post(
+        `${API_BASE_URL}/auth/refresh`,
+        { refresh_token: refreshToken },
+        { withCredentials: true }
+      );
       localStorage.setItem('vf_access_token', data.access_token);
       if (data.refresh_token) {
         localStorage.setItem('vf_refresh_token', data.refresh_token);
@@ -70,17 +72,11 @@ scheduleTokenRefresh();
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: 45000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
 });
-
-// Re-schedule after login sets a new token
-const origSetItem = localStorage.setItem.bind(localStorage);
-localStorage.setItem = (key, value) => {
-  origSetItem(key, value);
-  if (key === 'vf_access_token' && value) scheduleTokenRefresh();
-};
 
 // Request Interceptor: Attach JWT Token
 apiClient.interceptors.request.use(
@@ -137,6 +133,8 @@ apiClient.interceptors.response.use(
 
       const refreshToken = localStorage.getItem('vf_refresh_token');
       if (!refreshToken) {
+        processQueue(error, null);
+        isRefreshing = false;
         localStorage.removeItem('vf_access_token');
         localStorage.removeItem('vf_user');
         window.dispatchEvent(new Event('vf-auth-logout'));
@@ -144,14 +142,17 @@ apiClient.interceptors.response.use(
       }
 
       try {
-        const { data } = await axios.post(`${API_BASE_URL}/auth/refresh`, {
-          refresh_token: refreshToken,
-        });
+        const { data } = await axios.post(
+          `${API_BASE_URL}/auth/refresh`,
+          { refresh_token: refreshToken },
+          { withCredentials: true }
+        );
 
         localStorage.setItem('vf_access_token', data.access_token);
         if (data.refresh_token) {
           localStorage.setItem('vf_refresh_token', data.refresh_token);
         }
+        scheduleTokenRefresh();
 
         apiClient.defaults.headers.common.Authorization = `Bearer ${data.access_token}`;
         originalRequest.headers.Authorization = `Bearer ${data.access_token}`;
@@ -181,17 +182,26 @@ export const authAPI = {
     const response = await apiClient.post('/auth/login', { email, password });
     return response.data;
   },
-  register: async (email, password, fullName, role = 'operator') => {
+  register: async (email, password, fullName) => {
     const response = await apiClient.post('/auth/register', {
       email,
       password,
       full_name: fullName,
-      role,
     });
     return response.data;
   },
+  logout: async () => {
+    await apiClient.post('/auth/logout');
+  },
   getMe: async () => {
     const response = await apiClient.get('/auth/me');
+    return response.data;
+  },
+};
+
+export const systemAPI = {
+  getNetwork: async () => {
+    const response = await apiClient.get('/system/network');
     return response.data;
   },
 };

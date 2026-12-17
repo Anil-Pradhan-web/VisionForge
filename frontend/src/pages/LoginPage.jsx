@@ -25,7 +25,6 @@ export const LoginPage = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
-  const [role, setRole] = useState('operator');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -41,7 +40,7 @@ export const LoginPage = () => {
 
     try {
       if (isRegister) {
-        await register(email, password, fullName, role);
+        await register(email, password, fullName);
         toast.success(`Account created successfully!`);
       } else {
         await login(email, password);
@@ -63,16 +62,15 @@ export const LoginPage = () => {
   };
 
   const handleQuickFill = (targetRole) => {
+    if (!import.meta.env.DEV) return;
     if (targetRole === 'admin') {
       setEmail('admin@visionforge.ai');
       setPassword('adminpassword123');
       setFullName('Admin Manager');
-      setRole('admin');
     } else {
       setEmail('operator@visionforge.ai');
       setPassword('operatorpassword123');
       setFullName('Line Operator');
-      setRole('operator');
     }
     setIsRegister(false);
     setErrorMsg('');
@@ -177,22 +175,6 @@ export const LoginPage = () => {
                 </div>
               </div>
 
-              {isRegister && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Role
-                  </label>
-                  <select
-                    value={role}
-                    onChange={(e) => setRole(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#060c16] border border-slate-800 text-sm text-white focus:outline-none focus:border-cyan-500 font-mono"
-                  >
-                    <option value="operator">QA Operator — Run inspections & view reports</option>
-                    <option value="admin">Admin — Full access + golden reference management</option>
-                  </select>
-                </div>
-              )}
-
               <Button
                 type="submit"
                 variant="primary"
@@ -201,7 +183,7 @@ export const LoginPage = () => {
                 icon={ArrowRight}
                 className="w-full mt-2"
               >
-                {isRegister ? 'Create Account' : 'Sign In'}
+                {isRegister ? 'Create Operator Account' : 'Sign In'}
               </Button>
             </form>
 
@@ -221,28 +203,30 @@ export const LoginPage = () => {
             </div>
           </div>
 
-          {/* Demo Quick Fill */}
-          <div className="mt-8 pt-5 border-t border-slate-800/80">
-            <p className="text-[10px] font-mono text-slate-600 uppercase tracking-wider mb-2.5 text-center">
-              Demo Access
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleQuickFill('operator')}
-                className="px-3 py-2 rounded-xl bg-[#060c16] hover:bg-slate-800/80 border border-slate-800 text-[11px] font-mono text-slate-400 hover:text-white transition-all duration-200 hover:border-slate-700"
-              >
-                QA Operator
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickFill('admin')}
-                className="px-3 py-2 rounded-xl bg-[#060c16] hover:bg-slate-800/80 border border-cyan-500/30 text-[11px] font-mono text-cyan-400 hover:text-cyan-300 transition-all duration-200 hover:border-cyan-500/50"
-              >
-                System Admin
-              </button>
+          {/* Demo Quick Fill (development builds only) */}
+          {import.meta.env.DEV && (
+            <div className="mt-8 pt-5 border-t border-slate-800/80">
+              <p className="text-[10px] font-mono text-slate-600 uppercase tracking-wider mb-2.5 text-center">
+                Demo Access (Dev Only)
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleQuickFill('operator')}
+                  className="px-3 py-2 rounded-xl bg-[#060c16] hover:bg-slate-800/80 border border-slate-800 text-[11px] font-mono text-slate-400 hover:text-white transition-all duration-200 hover:border-slate-700"
+                >
+                  QA Operator
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickFill('admin')}
+                  className="px-3 py-2 rounded-xl bg-[#060c16] hover:bg-slate-800/80 border border-cyan-500/30 text-[11px] font-mono text-cyan-400 hover:text-cyan-300 transition-all duration-200 hover:border-cyan-500/50"
+                >
+                  System Admin
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* ── Right: Brand Panel ── */}

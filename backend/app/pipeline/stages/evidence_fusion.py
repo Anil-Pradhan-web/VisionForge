@@ -22,6 +22,7 @@ Key Responsibilities:
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
@@ -93,6 +94,14 @@ VLM_SEVERITY_MULTIPLIER: dict[str, float] = {
 }
 
 
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
+    except (ValueError, TypeError):
+        return default
+
+
 def _extract_agent_anomaly_score(record: EvidenceRecord) -> tuple[float, str | None]:
     """
     Extracts an anomaly score (0.0 = clean, 1.0 = severe defect) and issue tag
@@ -159,13 +168,14 @@ def _extract_agent_anomaly_score(record: EvidenceRecord) -> tuple[float, str | N
         ssim_val = evidence_data.get("ssim_score")
         if ssim_val is None:
             ssim_val = evidence_data.get("ssim")
-        if ssim_val is not None and isinstance(ssim_val, (int, float)):
-            if ssim_val < 0.70:
-                return 0.80, f"severe_ssim_drift:{ssim_val:.2f}"
-            if ssim_val < 0.80:
-                return 0.50, f"moderate_ssim_drift:{ssim_val:.2f}"
-            if ssim_val < 0.90:
-                return 0.20, f"minor_ssim_drift:{ssim_val:.2f}"
+        if ssim_val is not None and isinstance(ssim_val, (int, float)) and math.isfinite(float(ssim_val)):
+            ssim_f = float(ssim_val)
+            if ssim_f < 0.70:
+                return 0.80, f"severe_ssim_drift:{ssim_f:.2f}"
+            if ssim_f < 0.80:
+                return 0.50, f"moderate_ssim_drift:{ssim_f:.2f}"
+            if ssim_f < 0.90:
+                return 0.20, f"minor_ssim_drift:{ssim_f:.2f}"
 
         # 3. Check generic defect flag / match status
         match_status = evidence_data.get("match_status")
@@ -184,8 +194,8 @@ def _extract_agent_anomaly_score(record: EvidenceRecord) -> tuple[float, str | N
         has_defect = evidence_data.get("has_defect", False)
         match_status = evidence_data.get("match_status", "match")
         mismatches = evidence_data.get("mismatches", [])
-        similarity = float(evidence_data.get("similarity", 1.0))
-        threshold = float(evidence_data.get("threshold", 0.85))
+        similarity = _finite_float(evidence_data.get("similarity", 1.0), 1.0)
+        threshold = _finite_float(evidence_data.get("threshold", 0.85), 0.85)
 
         # Only flag tampering if OCR agent found a defect or similarity fell below threshold
         if has_defect or match_status == "mismatch" or similarity < threshold:
@@ -216,8 +226,9 @@ def _extract_agent_anomaly_score(record: EvidenceRecord) -> tuple[float, str | N
     if record.agent_type == AgentType.LABEL:
         match = evidence_data.get("match", True)
         match_score = evidence_data.get("match_score")
-        confidence = evidence_data.get("confidence", record.confidence)
-        score_to_check = match_score if match_score is not None else confidence
+        confidence = _finite_float(evidence_data.get("confidence", record.confidence), 0.0)
+        score_to_check = _finite_float(match_score, confidence) if match_score is not None else confidence
+        score_to_check = max(0.0, min(1.0, score_to_check))
         if not match or score_to_check < 0.65:
             return 0.75, f"label_mismatch_low_conf:{score_to_check:.2f}"
 
@@ -271,9 +282,11 @@ async def run_evidence_fusion(state: InspectionState) -> StageResult:
         roi_groups[r.roi_id].append(r)
         agent_groups[r.agent_type].append(r)
 
-    # Calculate weighted anomaly scores
+    # Calculate weighted anomaly scores (exclude failed records from denominator so they never dilute valid defect signals)
     weighted_scores: list[float] = []
     weights: list[float] = []
+    valid_scores: list[float] = []
+    failed_count = 0
     detected_issues: list[str] = []
     roi_summaries: list[dict[str, Any]] = []
 
@@ -283,9 +296,14 @@ async def run_evidence_fusion(state: InspectionState) -> StageResult:
 
         for r in recs:
             score, issue = _extract_agent_anomaly_score(r)
-            agent_weight = AGENT_WEIGHTS.get(r.agent_type, 0.30)
-            weighted_scores.append(score * agent_weight)
-            weights.append(agent_weight)
+            score = max(0.0, min(1.0, _finite_float(score, 0.0)))
+            if r.failed:
+                failed_count += 1
+            else:
+                agent_weight = AGENT_WEIGHTS.get(r.agent_type, 0.30)
+                weighted_scores.append(score * agent_weight)
+                weights.append(agent_weight)
+                valid_scores.append(score)
 
             if issue:
                 detected_issues.append(issue)
@@ -309,43 +327,54 @@ async def run_evidence_fusion(state: InspectionState) -> StageResult:
         detected_issues.append("authenticity_flagged")
 
     ref_sim = state.memory.similarity_score
-    if ref_sim is not None and ref_sim < 0.70:
+    if ref_sim is not None and _finite_float(ref_sim, 1.0) < 0.70:
         weighted_scores.append(0.70 * 0.30)
         weights.append(0.30)
-        detected_issues.append(f"low_reference_similarity:{ref_sim:.2f}")
+        detected_issues.append(f"low_reference_similarity:{float(ref_sim):.2f}")
 
     # Compute composite fraud probability (0.0 to 1.0) with Critical Anomaly Max-Pooling
-    critical_defect_scores = [
-        score for r in records
-        if (score := _extract_agent_anomaly_score(r)[0]) >= 0.75
-    ]
+    all_scores = valid_scores + ([0.20] * failed_count)
+    critical_defect_scores = [s for s in valid_scores if s >= 0.75]
     max_critical_score = max(critical_defect_scores, default=0.0)
+    total_weight = sum(weights)
 
-    if weights and sum(weights) > 0:
-        avg_weighted = sum(weighted_scores) / sum(weights)
-        max_single_score = max([_extract_agent_anomaly_score(r)[0] for r in records], default=0.0)
+    if weights and total_weight > 0:
+        avg_weighted = sum(weighted_scores) / total_weight
+        max_single_score = max(all_scores, default=0.0)
         blended_score = 0.65 * avg_weighted + 0.35 * max_single_score
-        # Max-pooling guarantees critical defects (>=0.75) are never diluted below quarantine threshold
         if max_critical_score >= 0.75:
             composite_prob = round(min(1.0, max(max_critical_score, blended_score)), 4)
         else:
             composite_prob = round(min(1.0, blended_score), 4)
+    elif failed_count > 0:
+        composite_prob = 0.35
     else:
         composite_prob = 0.0
+
+    # Agent failures represent incomplete coverage and must prevent silent auto-approval
+    incomplete_coverage = failed_count > 0
+    if incomplete_coverage:
+        composite_prob = round(max(composite_prob, 0.35), 4)
 
     fraud_score_pct = round(composite_prob * 100.0, 2)
     primary_category = determine_primary_fraud_category(detected_issues)
 
-    # Composite confidence in this assessment
-    if records:
-        avg_agent_conf = sum(r.confidence for r in records) / len(records)
+    # Composite confidence computed honestly over finite records (no fabricated 85% default when empty)
+    finite_confs = [
+        max(0.0, min(1.0, _finite_float(r.confidence, 0.0)))
+        for r in records
+    ]
+    if finite_confs:
+        avg_agent_conf = sum(finite_confs) / len(finite_confs)
         composite_conf = round(avg_agent_conf * 100.0, 2)
     else:
-        composite_conf = 85.0
+        composite_conf = 0.0
 
     fused_payload: dict[str, Any] = {
         "total_evidence_records": len(records),
         "total_rois_evaluated": len(roi_groups),
+        "failed_agents_count": failed_count,
+        "incomplete_coverage": incomplete_coverage,
         "roi_summaries": roi_summaries,
         "detected_issues": detected_issues,
         "detected_issue_descriptions": [describe_issue(i) for i in detected_issues],

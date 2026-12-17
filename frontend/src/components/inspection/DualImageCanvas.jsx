@@ -19,22 +19,23 @@ import {
  *  - Pixel coordinates in reference image space (e.g. 1045, 575 in 1672x941)
  *  - Explicit bounding box objects with x, y, width, height or xmin, ymin, xmax, ymax
  */
-export const normalizeBoundingBox = (rawBbox, refWidth = 1672, refHeight = 941) => {
+export const normalizeBoundingBox = (
+  rawBbox,
+  refWidth = 1672,
+  refHeight = 941,
+  assumeCenter = false
+) => {
   if (!rawBbox) return { left: 10, top: 10, width: 20, height: 20 };
 
   let x = 0;
   let y = 0;
   let w = 0;
   let h = 0;
-  let isCenter = false;
+  let isCenter = Boolean(assumeCenter);
 
   if (Array.isArray(rawBbox)) {
     if (rawBbox.length >= 4) {
       [x, y, w, h] = rawBbox;
-      // YOLO normalized center format [xc, yc, w, h] where all are <= 1.0
-      if (x <= 1 && y <= 1 && w <= 1 && h <= 1 && (w > 0 || h > 0)) {
-        isCenter = true;
-      }
     }
   } else if (typeof rawBbox === 'object') {
     x = rawBbox.x ?? rawBbox.left ?? rawBbox.x_min ?? rawBbox.xmin ?? 0;
@@ -63,11 +64,13 @@ export const normalizeBoundingBox = (rawBbox, refWidth = 1672, refHeight = 941) 
       topPct = (y - h / 2) * 100;
     }
 
+    const left = Math.max(0, Math.min(100, leftPct));
+    const top = Math.max(0, Math.min(100, topPct));
     return {
-      left: Math.max(0, Math.min(100, leftPct)),
-      top: Math.max(0, Math.min(100, topPct)),
-      width: Math.max(0.5, Math.min(100, widthPct)),
-      height: Math.max(0.5, Math.min(100, heightPct)),
+      left,
+      top,
+      width: Math.max(0.5, Math.min(100 - left, widthPct)),
+      height: Math.max(0.5, Math.min(100 - top, heightPct)),
     };
   }
 
@@ -85,11 +88,13 @@ export const normalizeBoundingBox = (rawBbox, refWidth = 1672, refHeight = 941) 
     topPct = ((y - h / 2) / actualH) * 100;
   }
 
+  const left = Math.max(0, Math.min(100, leftPct));
+  const top = Math.max(0, Math.min(100, topPct));
   return {
-    left: Math.max(0, Math.min(100, leftPct)),
-    top: Math.max(0, Math.min(100, topPct)),
-    width: Math.max(0.5, Math.min(100, widthPct)),
-    height: Math.max(0.5, Math.min(100, heightPct)),
+    left,
+    top,
+    width: Math.max(0.5, Math.min(100 - left, widthPct)),
+    height: Math.max(0.5, Math.min(100 - top, heightPct)),
   };
 };
 
@@ -385,8 +390,9 @@ export const DualImageCanvas = ({
                       classColorMap[clsName] || 'border-cyan-400 text-cyan-300 bg-cyan-500/20';
                     const normalized = normalizeBoundingBox(
                       box.bounding_box || box.bbox || box.box,
-                      defaultRefWidth,
-                      defaultRefHeight
+                      inspectionDims.width || defaultRefWidth,
+                      inspectionDims.height || defaultRefHeight,
+                      true
                     );
                     const isHovered = hoveredBoxIdx === i;
                     const isTopEdge = normalized.top < 6;
@@ -428,7 +434,8 @@ export const DualImageCanvas = ({
                     const normalized = normalizeBoundingBox(
                       roi.bounding_box || roi.bbox || roi.box,
                       defaultRefWidth,
-                      defaultRefHeight
+                      defaultRefHeight,
+                      false
                     );
                     const isTopEdge = normalized.top < 6;
 

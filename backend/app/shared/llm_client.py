@@ -251,6 +251,12 @@ def _extract_retryable(status_code: int) -> bool:
     return status_code == 429 or status_code >= 500
 
 
+def _redact_secrets(text: str) -> str:
+    """Strip API keys and bearer tokens before logging or storing errors."""
+    redacted = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", text)
+    return re.sub(r"(Bearer\s+)[^\s\"']+", r"\1[REDACTED]", redacted)
+
+
 class BaseProviderClient:
     """Shared HTTP plumbing for provider clients."""
 
@@ -271,6 +277,15 @@ class BaseProviderClient:
         last_exc: Exception | None = None
         backoff = self._config.initial_backoff_seconds
 
+        if not self._config.api_key or not self._config.api_key.strip():
+            raise LLMProviderHTTPError(
+                provider=self.provider,
+                status_code=0,
+                message=f"{self.provider.value} API key is not configured",
+                retryable=True,
+                attempt=0,
+            )
+
         while attempt < self._config.max_retries:
             attempt += 1
             start = time.perf_counter()
@@ -288,7 +303,7 @@ class BaseProviderClient:
                     return response.json(), attempt, latency_ms
 
                 retryable = _extract_retryable(response.status_code)
-                body_text = response.text[:500]
+                body_text = _redact_secrets(response.text[:500])
                 logger.warning(
                     "provider=%s status=%s attempt=%s retryable=%s body=%s",
                     self.provider.value,
@@ -297,6 +312,16 @@ class BaseProviderClient:
                     retryable,
                     body_text,
                 )
+
+                if response.status_code in (401, 403):
+                    raise LLMProviderHTTPError(
+                        provider=self.provider,
+                        status_code=response.status_code,
+                        message=body_text,
+                        retryable=False,
+                        attempt=attempt,
+                        retry_after_seconds=120.0,
+                    )
 
                 # For 502/503/504 (high demand spike / server overloaded):
                 # Fast-fail immediately so backup provider takes over instantly without stalling
@@ -313,6 +338,7 @@ class BaseProviderClient:
                         message=body_text,
                         retryable=True,
                         attempt=attempt,
+                        retry_after_seconds=15.0,
                     )
 
                 # Check if provider explicitly reported a cooldown duration (e.g. Gemini / Groq 429)
@@ -344,6 +370,7 @@ class BaseProviderClient:
                             message=body_text,
                             retryable=True,
                             attempt=attempt,
+                            retry_after_seconds=min(retry_delay, 120.0),
                         )
 
                 if not retryable or attempt >= self._config.max_retries:
@@ -353,23 +380,26 @@ class BaseProviderClient:
                         message=body_text,
                         retryable=retryable,
                         attempt=attempt,
+                        retry_after_seconds=30.0 if response.status_code == 429 else None,
                     )
 
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
+                safe_err = _redact_secrets(str(exc))
                 logger.warning(
                     "provider=%s transport_error=%s attempt=%s (fast-failing to trigger failover)",
                     self.provider.value,
-                    str(exc),
+                    safe_err,
                     attempt,
                 )
                 # Transport / timeout error — fail fast to let backup provider execute immediately
                 raise LLMProviderHTTPError(
                     provider=self.provider,
                     status_code=0,
-                    message=f"transport error: {exc}",
+                    message=f"transport error: {safe_err}",
                     retryable=True,
                     attempt=attempt,
+                    retry_after_seconds=20.0,
                 ) from exc
 
             # Calculate sleep: if provider requested a short delay (<=5s), wait that exact duration
@@ -401,13 +431,16 @@ class LLMProviderHTTPError(Exception):
         message: str,
         retryable: bool,
         attempt: int,
+        retry_after_seconds: float | None = None,
     ) -> None:
-        super().__init__(message)
+        safe_msg = _redact_secrets(message)
+        super().__init__(safe_msg)
         self.provider = provider
         self.status_code = status_code
-        self.message = message
+        self.message = safe_msg
         self.retryable = retryable
         self.attempt = attempt
+        self.retry_after_seconds = retry_after_seconds
 
 
 class GroqProviderClient(BaseProviderClient):
@@ -477,7 +510,7 @@ class GroqProviderClient(BaseProviderClient):
             )
             return response.status_code == 200
         except (httpx.TimeoutException, httpx.TransportError) as exc:
-            logger.warning("groq health_check failed: %s", exc)
+            logger.warning("groq health_check failed: %s", _redact_secrets(str(exc)))
             return False
 
     @staticmethod
@@ -542,11 +575,11 @@ class GeminiProviderClient(BaseProviderClient):
         model: str,
         images: Optional[list[ImageInput]],
     ) -> LLMResponse:
-        url = (
-            f"{self._config.base_url}/models/{model}:generateContent"
-            f"?key={self._config.api_key}"
-        )
-        headers = {"Content-Type": "application/json"}
+        url = f"{self._config.base_url}/models/{model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self._config.api_key,
+        }
 
         parts: list[dict[str, Any]] = []
         user_text = "\n".join(m.content for m in request.messages if m.role != "system")
@@ -586,12 +619,16 @@ class GeminiProviderClient(BaseProviderClient):
         return self._parse_gemini_response(raw, model, attempt, latency_ms, request)
 
     async def health_check(self) -> bool:
-        url = f"{self._config.base_url}/models?key={self._config.api_key}"
+        url = f"{self._config.base_url}/models"
         try:
-            response = await self._client.get(url, timeout=self._config.timeout_seconds)
+            response = await self._client.get(
+                url,
+                headers={"x-goog-api-key": self._config.api_key},
+                timeout=self._config.timeout_seconds,
+            )
             return response.status_code == 200
         except (httpx.TimeoutException, httpx.TransportError) as exc:
-            logger.warning("gemini health_check failed: %s", exc)
+            logger.warning("gemini health_check failed: %s", _redact_secrets(str(exc)))
             return False
 
     @staticmethod
@@ -668,12 +705,21 @@ def _safe_json_loads(content: str) -> Optional[dict[str, Any]]:
     except json.JSONDecodeError:
         pass
 
-    # 3. Extract the first { ... } block from surrounding prose
+    # 3. Balanced JSON object scan via JSONDecoder.raw_decode from first `{`
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                obj, _end = decoder.raw_decode(cleaned, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+
+    # 4. Fallback: Extract { ... } block with trailing-comma repair
     brace_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if brace_match:
-        candidate = brace_match.group(0)
-        # Fix trailing commas before } or ] (invalid JSON but common in LLM output)
-        candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+        candidate = re.sub(r",\s*([}\]])", r"\1", brace_match.group(0))
         try:
             result = json.loads(candidate)
             if isinstance(result, dict):
@@ -681,7 +727,7 @@ def _safe_json_loads(content: str) -> Optional[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
 
-    # 4. One more attempt: fix trailing commas on the full cleaned text
+    # 5. One more attempt: fix trailing commas on the full cleaned text
     try:
         fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
         result = json.loads(fixed)
@@ -727,6 +773,22 @@ class LLMClient:
             LLMProvider.GEMINI: GeminiProviderClient(self._config.gemini, self._http_client),
         }
         self._vlm_counter: int = 0
+        self._cooldown_until: dict[LLMProvider, float] = {}
+        self._state_lock = asyncio.Lock()
+
+    def is_in_cooldown(self, provider: LLMProvider) -> bool:
+        return time.monotonic() < self._cooldown_until.get(provider, 0.0)
+
+    def _record_cooldown(self, provider: LLMProvider, exc: LLMProviderHTTPError) -> None:
+        if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+            duration = exc.retry_after_seconds
+        elif exc.status_code in (401, 403):
+            duration = 120.0
+        elif exc.status_code == 429 or exc.status_code >= 500 or exc.status_code == 0:
+            duration = 20.0
+        else:
+            return
+        self._cooldown_until[provider] = time.monotonic() + duration
 
     async def aclose(self) -> None:
         if self._owns_http_client:
@@ -773,8 +835,10 @@ class LLMClient:
                 )
             else:
                 # 50/50 Round-Robin Load Balancing between Gemini and Groq
-                self._vlm_counter += 1
-                if self._vlm_counter % 2 == 1:
+                async with self._state_lock:
+                    self._vlm_counter += 1
+                    turn = self._vlm_counter
+                if turn % 2 == 1:
                     # Odd: Gemini primary, Groq fallback
                     primary_route = routing.primary
                     fallback_route = routing.fallback
@@ -799,9 +863,36 @@ class LLMClient:
             ]
         errors: list[LLMErrorInfo] = []
 
-        for route, is_fallback in candidates:
+        active_candidates = [
+            (route, is_fallback)
+            for route, is_fallback in candidates
+            if not self.is_in_cooldown(route.provider)
+        ]
+        if not active_candidates:
+            for route, _ in candidates:
+                errors.append(
+                    LLMErrorInfo(
+                        provider=route.provider,
+                        model=route.model,
+                        code="circuit_open",
+                        message=f"Provider {route.provider.value} in cooldown after prior failure",
+                        retryable=True,
+                        attempt=0,
+                        failover_available=False,
+                    )
+                )
+            raise LLMClientError(
+                message=(
+                    f"All providers in cooldown for task={request.task.value} "
+                    f"capability={capability.value}"
+                ),
+                errors=errors,
+            )
+
+        for idx, (route, is_fallback) in enumerate(active_candidates):
             model = request.model if (request.model and not is_fallback) else route.model
             client = self._providers[route.provider]
+            failover_available = idx < len(active_candidates) - 1
 
             try:
                 logger.info(
@@ -827,7 +918,7 @@ class LLMClient:
                     and response.parsed is None
                 ):
                     repaired = _safe_json_loads(response.content)
-                    if repaired is None and not is_fallback:
+                    if repaired is None and failover_available:
                         logger.warning(
                             "provider=%s returned invalid JSON for task=%s; "
                             "attempting failover",
@@ -844,10 +935,11 @@ class LLMClient:
                     elif repaired is not None:
                         response = response.model_copy(update={"parsed": repaired})
 
+                self._cooldown_until.pop(route.provider, None)
                 return response.model_copy(update={"used_fallback": is_fallback})
 
             except LLMProviderHTTPError as exc:
-                failover_available = not is_fallback
+                self._record_cooldown(exc.provider, exc)
                 errors.append(
                     LLMErrorInfo(
                         provider=exc.provider,

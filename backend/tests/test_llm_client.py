@@ -413,3 +413,39 @@ async def test_health_check_connectivity():
 
     assert health[LLMProvider.GROQ] is True
     assert health[LLMProvider.GEMINI] is True
+
+    get_urls = [c.args[0] for c in mock_http.get.call_args_list]
+    gemini_get = next(c for c in mock_http.get.call_args_list if "gemini.test" in c.args[0])
+    assert "key=" not in gemini_get.args[0]
+    assert gemini_get.kwargs["headers"]["x-goog-api-key"] == "test-gemini-key"
+    assert all("key=" not in u for u in get_urls)
+
+
+@pytest.mark.asyncio
+async def test_gemini_generate_uses_header_not_query_key():
+    """Gemini requests pass API key via x-goog-api-key header instead of ?key= query params."""
+    config = make_test_config()
+    mock_http = AsyncMock(spec=httpx.AsyncClient)
+    gemini_response = {
+        "candidates": [{"content": {"parts": [{"text": "clean"}]}, "finishReason": "STOP"}]
+    }
+    mock_http.post.return_value = httpx.Response(
+        status_code=200,
+        json=gemini_response,
+        request=httpx.Request("POST", "https://api.gemini.test"),
+    )
+
+    client = LLMClient(config=config, http_client=mock_http)
+    req = LLMRequest(
+        task=LLMTask.JUDGE,
+        capability=LLMCapability.TEXT,
+        messages=[LLMMessage(role="user", content="Ping")],
+        preferred_provider=LLMProvider.GEMINI,
+    )
+    resp = await client.generate_text(req)
+
+    assert resp.content == "clean"
+    called_url = mock_http.post.call_args.args[0]
+    called_headers = mock_http.post.call_args.kwargs["headers"]
+    assert "key=" not in called_url
+    assert called_headers["x-goog-api-key"] == "test-gemini-key"

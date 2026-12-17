@@ -3,6 +3,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { Smartphone, MonitorX, ArrowRight } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import { Button } from '../common/Button';
+import { systemAPI } from '../../services/api';
 
 const isLocalHost = () => {
   const h = window.location.hostname;
@@ -35,10 +36,7 @@ export const DesktopGuardModal = ({ isOpen, onClose, onContinueDesktop }) => {
       // 3) Dev on localhost → substitute host with this machine's LAN IP
       //    so a phone on the same Wi-Fi can actually reach the server.
       try {
-        const token = localStorage.getItem('token') || localStorage.getItem('access_token');
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch('/api/v1/system/network', { headers });
-        const data = await res.json();
+        const data = await systemAPI.getNetwork();
         if (!cancelled && data?.ip && data.ip !== 'localhost') {
           const p = port || '5173';
           setQrUrl(`${protocol}//${data.ip}:${p}${pathname}${search}`);

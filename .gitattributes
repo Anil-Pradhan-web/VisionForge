@@ -1,3 +1,5 @@
 # GitHub Linguist / language statistics
 # Architecture diagrams are exported documentation artifacts, not application source.
 diagrams/*.html linguist-documentation
+# Exclude training notebooks from repository language percentages.
+*.ipynb linguist-detectable=false

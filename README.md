@@ -289,8 +289,6 @@ Listed openly so nobody is surprised:
 
 ---
 
-## Authors and License
-
-Built by **[Anil Pradhan](https://github.com/Anil-Pradhan-web)** and **Disha Nayak**.
+##  License
 
 License: proprietary and confidential. All rights reserved. Not open source.

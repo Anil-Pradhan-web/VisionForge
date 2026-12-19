@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -39,17 +38,6 @@ class TokenResponse(BaseModel):
 
 
 class UserResponse(BaseModel):
-    id: uuid.UUID
-    email: str
-    full_name: str
-    role: str
-    is_active: bool
-    created_at: datetime
-
-    model_config = {"from_attributes": True}
-
-
-class MeResponse(BaseModel):
     id: uuid.UUID
     email: str
     full_name: str

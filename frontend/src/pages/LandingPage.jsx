@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   AlertTriangle,
   ArrowRight,
-  ArrowUpRight,
   FileText,
   Layers,
   Search,
@@ -18,8 +17,6 @@ import {
   Lock,
   Globe,
   Clock,
-  TrendingDown,
-  Building2,
   Cpu,
   Factory,
   Battery,
@@ -51,8 +48,8 @@ export const LandingPage = () => {
   ];
 
   const metrics = [
-    { value: '4,448+', label: 'Training Images', sublabel: 'Real hardware' },
-    { value: '59,773', label: 'Annotated Components', sublabel: 'Across 8 classes' },
+    { value: '4,432', label: 'Training Images', sublabel: 'Real hardware' },
+    { value: '76,624', label: 'Annotated Components', sublabel: 'Across 8 classes' },
     { value: '< 30s', label: 'Pipeline Execution', sublabel: 'End-to-end' },
     { value: '96.5%', label: 'Verdict Confidence', sublabel: 'Production accuracy' },
   ];

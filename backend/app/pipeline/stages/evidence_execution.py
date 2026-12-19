@@ -32,8 +32,6 @@ from app.shared.evidence_store import AgentType
 from app.shared.memory import PipelineStageName, StageResult
 from app.utils.image_utils import (
     BoundingBox,
-    BoundingBoxError,
-    ImageProcessingError,
     ImageSource,
     NormalizedBoundingBox,
     crop_normalized_roi_pair,

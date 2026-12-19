@@ -218,10 +218,6 @@ export const productsAPI = {
     });
     return response.data;
   },
-  get: async (id) => {
-    const response = await apiClient.get(`/products/${id}`);
-    return response.data;
-  },
   delete: async (id) => {
     const response = await apiClient.delete(`/products/${id}`);
     return response.data;
@@ -273,11 +269,6 @@ export const reportsAPI = {
       reports: items,
     };
   },
-  get: async (id) => {
-    const response = await apiClient.get(`/reports/${id}`);
-    return response.data;
-  },
-  downloadPdfUrl: (id) => `/api/v1/reports/${id}/pdf`,
   downloadPdf: async (id, filename = 'inspection-report.pdf') => {
     const response = await apiClient.get(`/reports/${id}/pdf`, {
       responseType: 'blob',
@@ -301,10 +292,6 @@ export const analyticsAPI = {
   getSummary: async () => {
     const response = await apiClient.get('/analytics/summary');
     return response.data;
-  },
-  getByVendor: async () => {
-    const response = await apiClient.get('/analytics/by-vendor');
-    return response.data?.items || (Array.isArray(response.data) ? response.data : []);
   },
   getByLocation: async () => {
     const response = await apiClient.get('/analytics/by-location');

@@ -9,7 +9,6 @@ import {
   Plus,
   Trash2,
   ArrowRight,
-  AlertCircle,
   FileImage,
 } from 'lucide-react';
 import { vendorsAPI, inspectionsAPI, productsAPI } from '../services/api';

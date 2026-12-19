@@ -459,7 +459,7 @@ class VLMAgent(BaseAgent):
                     elif affected_area and affected_area.lower() not in ("none", "unknown", "n/a"):
                         desc_clean = f"Observed anomaly affecting {affected_area}."
                     else:
-                        desc_clean = f"Observed hardware discrepancy during visual inspection."
+                        desc_clean = "Observed hardware discrepancy during visual inspection."
                 explanation = (
                     f"{roi_name}: {defect_title} detected (severity: {severity}) — "
                     f"{desc_clean}"

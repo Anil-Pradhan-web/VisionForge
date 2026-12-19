@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import shutil
 import uuid
@@ -34,6 +35,8 @@ from app.schemas.inspection import (
     InspectionReviewRequest,
 )
 from app.utils.file_utils import UploadValidationError, save_upload_file, validate_image_extension
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/inspections", tags=["inspections"])
 

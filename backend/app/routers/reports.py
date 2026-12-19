@@ -12,7 +12,6 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
-import os
 import shutil
 from pathlib import Path
 from typing import Optional
@@ -28,10 +27,8 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import assert_inspection_access, get_current_user, require_roles
 from app.models.evidence import Evidence
-from app.models.inspection import Inspection, InspectionStatus
-from app.models.product import GoldenReference
+from app.models.inspection import Inspection
 from app.models.user import User, UserRole
-from app.models.vendor import Vendor
 from app.utils.file_utils import UploadValidationError, resolve_contained_path, sanitize_slug
 from app.schemas.report import (
     AgentEvidenceItem,

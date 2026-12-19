@@ -57,8 +57,3 @@ class VendorDropdown(BaseModel):
     name: str
     site_name: str
     code: str
-
-
-class VendorListResponse(BaseModel):
-    total: int
-    items: list[VendorResponse]

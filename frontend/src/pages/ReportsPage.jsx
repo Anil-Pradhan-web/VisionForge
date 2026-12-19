@@ -3,16 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import {
   FileSpreadsheet,
   Search,
-  Filter,
   FileDown,
   Eye,
   Trash2,
-  Calendar,
-  Building2,
-  MapPin,
   RefreshCw,
   Loader2,
-  AlertTriangle,
 } from 'lucide-react';
 import { reportsAPI } from '../services/api';
 import { Button } from '../components/common/Button';

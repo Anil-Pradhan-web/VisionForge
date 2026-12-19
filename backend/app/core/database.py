@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import asynccontextmanager
 from datetime import date, datetime
 from enum import Enum
 from typing import Any, AsyncGenerator
@@ -134,21 +133,6 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             logger.exception("DB session rolled back due to exception")
-            raise
-        finally:
-            await session.close()
-
-
-@asynccontextmanager
-async def db_session_ctx() -> AsyncGenerator[AsyncSession, None]:
-    """Use outside FastAPI DI — pipeline stages, background tasks, scripts."""
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            logger.exception("DB session (ctx manager) rolled back due to exception")
             raise
         finally:
             await session.close()

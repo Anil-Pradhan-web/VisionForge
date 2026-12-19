@@ -7,7 +7,6 @@ from io import BytesIO
 from pathlib import Path
 
 import numpy as np
-import requests
 import torch
 from PIL import Image
 
@@ -54,8 +53,8 @@ class EmbeddingService:
     corrupt a 3072-dim index with a 512-dim vector.
     """
 
-    def __init__(self, clip_model_name: str = "ViT-B-32", create_fallback: bool = True):
-        self.clip_model_name = clip_model_name
+    def __init__(self, clip_model_name: str | None = None, create_fallback: bool = True):
+        self.clip_model_name = clip_model_name or settings.CLIP_MODEL
         self.clip_model = None
         self.clip_preprocess = None
         self.clip_tokenizer = None
@@ -66,7 +65,7 @@ class EmbeddingService:
         self._provider: str | None = None
         self._lock = threading.RLock()
         self._clip_fallback: EmbeddingService | None = (
-            EmbeddingService(clip_model_name=clip_model_name, create_fallback=False)
+            EmbeddingService(clip_model_name=self.clip_model_name, create_fallback=False)
             if create_fallback
             else None
         )

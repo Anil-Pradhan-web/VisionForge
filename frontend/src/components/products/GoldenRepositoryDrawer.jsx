@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Database, Plus, Trash2, CheckCircle, Image as ImageIcon, Loader2, AlertCircle } from 'lucide-react';
+import { Database, Plus, Trash2, CheckCircle, Loader2 } from 'lucide-react';
 import { productsAPI } from '../../services/api';
 import { Button } from '../common/Button';
 import { Modal } from '../common/Modal';

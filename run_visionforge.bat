@@ -15,14 +15,14 @@ echo.
 echo [1/5] Verifying System Prerequisites...
 where python >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo [ERROR] Python not found in system PATH. Please install Python 3.11+.
+    echo [ERROR] Python not found in system PATH. Please install Python 3.13+.
     pause
     exit /b 1
 )
 
 where npm >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo [ERROR] Node.js / npm not found in system PATH. Please install Node.js v18+.
+    echo [ERROR] Node.js / npm not found in system PATH. Please install Node.js 20.19+ (or 22.12+).
     pause
     exit /b 1
 )

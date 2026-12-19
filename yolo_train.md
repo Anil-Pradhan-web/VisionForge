@@ -114,7 +114,7 @@ Total notebook runtime was `~63.8 minutes` (`3,827.7s`), including `13m 53s` ini
   - [Vision_Forge_Testing/golden_battery.png](Vision_Forge_Testing/golden_battery.png): detected `2` `battery_cell` boxes (`0.777`, `0.477`).
 - **Backend Automated Verification:**
   - `pytest tests/test_structural_yolo.py tests/test_structural_agent.py tests/test_pipeline_e2e_contracts.py -v --tb=short` -> **`21 passed in 14.17s`** (including `test_structural_real_weights_loading`).
-  - `pytest --ignore=tests/test_prepare_yolo_dataset.py --tb=short` -> **`231 passed in 17.06s`** *(note: [test_prepare_yolo_dataset.py](backend/tests/test_prepare_yolo_dataset.py) was excluded because the one-off local `backend/scripts/prepare_yolo_dataset.py` cleanup script was removed after dataset generation).*
+  - `pytest -q` -> **`235 passed in 20.37s`** *(full suite; the orphaned dataset-prep test that imported a missing one-off script was removed during cleanup).*
 
 ### Recommended Next Training Upgrades (Future Iteration)
 1. **Higher Resolution / Tiling for Dense SMDs:** Train with `imgsz=1024` or `1280` (or tile dense `ML365`-style motherboards into `640x640` overlapping crops / SAHI slices) to lift `capacitor`, `resistor`, and `connector` recall.

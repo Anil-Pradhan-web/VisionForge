@@ -19,11 +19,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.shared.evidence_store import AgentType
-from app.utils.image_utils import (
-    ImageSource,
-    load_cv_image,
-    load_pil_image,
-)
+from app.utils.image_utils import ImageSource
 
 logger = logging.getLogger("app.pipeline.agents.base")
 

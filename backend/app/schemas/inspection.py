@@ -33,16 +33,6 @@ class EvidenceResponse(BaseModel):
 
 # ── Request Schemas ───────────────────────────────────────────────────────────
 
-class InspectionCreate(BaseModel):
-    vendor_id: uuid.UUID
-    location: str = Field(min_length=1, max_length=255)
-
-
-class InspectionUpdate(BaseModel):
-    review_decision: Optional[str] = None
-    reviewer_comment: Optional[str] = None
-
-
 class InspectionReviewRequest(BaseModel):
     """Human-review submission.
 

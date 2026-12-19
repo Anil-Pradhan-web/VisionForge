@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Scale, CheckCircle2, AlertOctagon, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, AlertOctagon, AlertTriangle } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import { Button } from '../common/Button';
 import { inspectionsAPI } from '../../services/api';

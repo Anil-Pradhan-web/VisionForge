@@ -154,7 +154,7 @@ Trained for 90 epochs on cleaned data, then tested on a held-out split. These nu
 
 ### Tests
 
-- **235 backend tests pass** (when excluding one broken file, see [Known Issues](#known-issues)).
+- **235 backend tests pass** (`python -m pytest -q`).
 - Frontend lint passes and the production build succeeds. There are no frontend tests.
 
 ---
@@ -244,7 +244,7 @@ On Windows, `run_visionforge.bat` starts both servers.
 
 ```bash
 cd backend
-python -m pytest --ignore=tests/test_prepare_yolo_dataset.py -q
+python -m pytest -q
 ```
 
 Current result: **235 passed**. Update this number when it changes.
@@ -264,11 +264,9 @@ Listed openly so nobody is surprised:
 | Issue | Effect |
 |---|---|
 | **RAM template bug** | `ram_ddr4_v1.json` requires `ram_ic_chip` x8, but the detector has no such class. RAM inspections can falsely report missing components |
-| **Broken test file** | `tests/test_prepare_yolo_dataset.py` imports a script that is missing, so a full `pytest` run fails at collection |
 | **Weak small-part detection** | capacitor, resistor, and connector classes have low mAP@50 (about 0.10-0.16) |
 | **No CI** | There is no active GitHub Actions workflow in this checkout |
-| **Migration not tracked** | `002_sync_schema_and_enums.py` is untracked, and startup uses `create_all`, not Alembic |
-| **Stale UI numbers** | The landing page still shows old dataset counts (4,448 images, 59,773 components) |
+| **Migration lifecycle split** | Migrations are tracked and the Alembic upgrade path is tested, but app startup still bootstraps via `create_all` + legacy SQLite sync |
 | **Token handling** | Tokens are kept in browser `localStorage` and logout does not revoke them on the server |
 | **Only 3 golden references** | Motherboard, battery, and RAM only |
 | **No local text LLM** | Offline judging is rule-based only |
@@ -279,12 +277,12 @@ Listed openly so nobody is surprised:
 ## Roadmap
 
 1. Fix the RAM template (map to a supported class, or add the class and retrain) and add a regression test with the real weights.
-2. Fix test collection and add CI for backend tests, frontend lint, and build.
+2. Add CI for backend tests, frontend lint, and build.
 3. Retrain with higher resolution or tiling to improve the weak small-part classes.
-4. Decide the database lifecycle (Alembic vs. `create_all`) and commit all migrations.
+4. Finish the database lifecycle: switch startup to Alembic migrations or document the tested Alembic/`create_all` split.
 5. Harden for a pilot: token revocation, restricted API docs, rate limiting, audit logging.
 6. Pre-cache OCR and CLIP models for true offline use, and build a local CLIP index.
-7. Update stale UI metrics and docstrings.
+7. Update stale docstrings.
 8. Add more golden references and measure end-to-end accuracy on a labeled sample.
 
 ---

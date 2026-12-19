@@ -18,9 +18,7 @@ import pytest
 from app.utils.roi_templates import (
     AgentType,
     ROITemplate,
-    ROITemplateError,
     ROITemplateNotFoundError,
-    ROITemplateValidationError,
     ROIType,
     ROI_TYPE_TO_AGENT,
     clear_roi_template_cache,
@@ -30,7 +28,6 @@ from app.utils.roi_templates import (
     get_rois_by_priority,
     load_roi_template,
     ProductType,
-    validate_roi_template,
 )
 
 TEMPLATE_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / "roi_templates"

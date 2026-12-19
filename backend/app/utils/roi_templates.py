@@ -309,21 +309,6 @@ async def load_roi_template(
     return template
 
 
-def validate_roi_template(template: ROITemplate) -> None:
-    """
-    Re-run semantic validation on an already-constructed template instance.
-
-    Pydantic validators already run on construction; this exists as an
-    explicit entry point for callers (e.g. an admin upload endpoint) that
-    build a ROITemplate programmatically and want a dedicated validation
-    step before persisting it.
-    """
-    try:
-        ROITemplate.model_validate(template.model_dump(by_alias=True))
-    except Exception as exc:
-        raise ROITemplateValidationError(f"ROI template '{template.id}' failed validation: {exc}") from exc
-
-
 def get_rois_by_priority(template: ROITemplate) -> list[ROITemplateRegion]:
     return sorted(
         template.regions,

@@ -28,13 +28,6 @@ class GoldenReferenceCreate(GoldenReferenceBase):
     roi_template_path: Optional[str] = Field(default=None, max_length=1024)
 
 
-class GoldenReferenceUpdate(BaseModel):
-    part_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
-    description: Optional[str] = Field(default=None, max_length=2000)
-    roi_template_path: Optional[str] = Field(default=None, max_length=1024)
-    is_active: Optional[bool] = None
-
-
 class ProductResponse(GoldenReferenceBase):
     model_config = ConfigDict(from_attributes=True)
 
@@ -80,8 +73,3 @@ class ProductResponse(GoldenReferenceBase):
 
 # Routers reference this name — same schema, kept as an alias.
 GoldenReferenceResponse = ProductResponse
-
-
-class ProductListResponse(BaseModel):
-    total: int
-    items: list[ProductResponse]

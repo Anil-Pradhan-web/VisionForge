@@ -1,16 +1,13 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
-  ScanEye,
   ArrowLeft,
   Building2,
   MapPin,
   Layers,
-  Calendar,
   Loader2,
   CheckCircle2,
   AlertCircle,
-  FileDown,
 } from 'lucide-react';
 import { inspectionsAPI } from '../services/api';
 import { usePipelineSSE } from '../hooks/usePipelineSSE';
@@ -19,7 +16,6 @@ import { DualImageCanvas } from '../components/inspection/DualImageCanvas';
 import { EvidenceCard } from '../components/inspection/EvidenceCard';
 import { VerdictBanner } from '../components/inspection/VerdictBanner';
 import { ReviewModal } from '../components/inspection/ReviewModal';
-import { Button } from '../components/common/Button';
 import { useToast } from '../context/ToastContext';
 
 /**
@@ -67,7 +63,6 @@ export const InspectionDetailPage = () => {
   const toast = useToast();
 
   const [inspection, setInspection] = useState(null);
-  const [loading, setLoading] = useState(true);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
 
   // Fetch complete inspection data from API
@@ -79,8 +74,6 @@ export const InspectionDetailPage = () => {
     } catch (err) {
       console.error('Failed to load inspection:', err);
       toast.error('Failed to load inspection details');
-    } finally {
-      setLoading(false);
     }
   }, [id, toast]);
 
@@ -91,7 +84,6 @@ export const InspectionDetailPage = () => {
   // Hook for live SSE 8-stage progress stream
   const {
     currentStage,
-    stageName,
     completedStages,
     status: sseStatus,
     verdict: sseVerdict,

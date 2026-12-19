@@ -6,11 +6,7 @@ import {
   Building2,
   MapPin,
   Users,
-  AlertTriangle,
   CheckCircle,
-  ShieldCheck,
-  UserCheck,
-  Activity,
 } from 'lucide-react';
 import {
   ResponsiveContainer,

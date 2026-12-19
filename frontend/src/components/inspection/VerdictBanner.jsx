@@ -10,10 +10,6 @@ import {
   AlertOctagon,
   ListChecks,
   Activity,
-  Cpu,
-  FileText,
-  HelpCircle,
-  Loader2,
 } from 'lucide-react';
 import { Button } from '../common/Button';
 import { StatusChip } from '../common/StatusChip';

@@ -1,13 +1,13 @@
 import React from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Menu, ScanEye, Bell, ShieldCheck } from 'lucide-react';
+import { Menu, ScanEye, ShieldCheck } from 'lucide-react';
 import { Button } from '../common/Button';
 import { useAuth } from '../../context/AuthContext';
 
 export const Topbar = ({ onMenuClick }) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, isAdmin } = useAuth();
+  const { isAdmin } = useAuth();
 
   const getPageTitle = () => {
     const path = location.pathname;

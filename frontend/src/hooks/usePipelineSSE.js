@@ -93,7 +93,7 @@ export const usePipelineSSE = (inspectionId, onComplete) => {
       if (eventSourceRef.current) {
         try {
           eventSourceRef.current.close();
-        } catch (_) {}
+        } catch {}
       }
       if (pollingTimerRef.current) {
         clearInterval(pollingTimerRef.current);
